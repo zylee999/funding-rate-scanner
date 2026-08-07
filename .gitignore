@@ -1,0 +1,18 @@
+# Cache / runtime
+scan_result.json
+*.pyc
+__pycache__/
+nohup.out
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+test.html
+web_server.py
+*.jpg
+*.txt
