@@ -81,7 +81,7 @@ td.sym .pin.on{opacity:1;color:var(--accent)}
       <option value="" data-i18n="filter_rate_any">全部费率</option>
       <option value="0.001">≥0.1%</option><option value="0.005">≥0.5%</option><option value="0.01">≥1%</option><option value="0.05">≥5%</option>
     </select>
-    <button id="autoBtn" class="accent" onclick="toggleAuto()">Auto ⏸</button>
+    <button id="autoBtn" class="accent" onclick="toggleAuto()">WS Live</button>
     <button onclick="refresh()"><span data-i18n="scan">↻ 扫描</span></button>
     <button onclick="window.open('/api/export/csv')"><span data-i18n="export">↓ CSV</span></button>
   </div>
@@ -223,18 +223,89 @@ function update(arr,time){
 }
 async function poll(){try{var r=await fetch('/api/latest');var j=await r.json();if(auto)update(j.data||[],j.scan_time||'');}catch(e){}}
 async function refresh(){
-  document.getElementById('loading').style.display='';document.getElementById('tbl').style.display='none';
-  try{await fetch('/api/scan',{method:'POST'});}catch(e){}
-  for(var i=0;i<30;i++){await new Promise(function(r){setTimeout(r,2000)});
-    try{var r=await fetch('/api/latest');var j=await r.json();if(j.data&&j.data.length>0){update(j.data,j.scan_time);showT(t('toast_scan',{n:j.data.length}));return}}catch(e){}
+  // Fallback: REST refresh when WS is not connected
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send("trigger_enrich");
+    showT(lang === "zh" ? "已请求刷新" : "Refresh requested");
+    return;
   }
+  document.getElementById('loading').style.display='';document.getElementById('tbl').style.display='none';
+  try{var r=await fetch('/api/latest');var j=await r.json();if(j.data&&j.data.length>0){update(j.data,j.scan_time);showT(t('toast_scan',{n:j.data.length}));return}}catch(e){}
   document.getElementById('loading').style.display='none';document.getElementById('empty').style.display='';
 }
-function toggleAuto(){auto=!auto;var b=document.getElementById('autoBtn');b.textContent=auto?'Auto ⏸':'Auto ▶';b.className=auto?'accent':'';}
-applyLang();setSort('score');
-fetch('/api/scan',{method:'POST'}).catch(function(){});
-var fp=setInterval(function(){poll();if(data.length>0){clearInterval(fp);setInterval(poll,10000)}},3000);
-poll();
+function toggleAuto(){
+  // Toggle between WS and polling mode
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.close();
+  } else {
+    connectWS();
+  }
+}
+
+// ── WebSocket real-time connection (v3) ──
+var socket, wsReconnectTimer, wsBackoff = 1;
+
+function connectWS() {
+  var proto = window.location.protocol === "https:" ? "wss" : "ws";
+  var url = proto + "://" + window.location.host + "/ws/live";
+  
+  socket = new WebSocket(url);
+  
+  socket.onopen = function() {
+    document.getElementById("bar").classList.remove("on");
+    document.getElementById("bar").style.display = "none";
+    showT(lang === "zh" ? "实时数据已连接" : "Live data connected");
+    wsBackoff = 1;
+    auto = false;
+    var b = document.getElementById("autoBtn");
+    b.textContent = "WS Live";
+    b.className = "accent";
+  };
+  
+  socket.onmessage = function(event) {
+    try {
+      var payload = JSON.parse(event.data);
+      update(payload.data || [], payload.scan_time || "");
+    } catch(e) {
+      console.error("WS parse error", e);
+    }
+  };
+  
+  socket.onclose = function() {
+    showT(lang === "zh" ? "连接断开，重连中..." : "Disconnected, reconnecting...");
+    if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(function() {
+      wsBackoff = Math.min(wsBackoff * 2, 30);
+      connectWS();
+    }, wsBackoff * 1000);
+  };
+  
+  socket.onerror = function(err) {
+    console.error("WS error", err);
+    socket.close();
+  };
+  
+  // Heartbeat ping every 25s
+  setInterval(function() {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send("ping");
+    }
+  }, 25000);
+}
+
+// On load, connect WebSocket. Fallback to polling if WS fails after 5s.
+applyLang();setSort("score");
+var wsTimeout = setTimeout(function() {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    // Fallback: use REST polling
+    document.getElementById("bar").style.display = "block";
+    document.getElementById("bar").textContent = lang === "zh" ? "WebSocket 不可用，使用轮询模式" : "WS unavailable, polling mode";
+    document.getElementById("bar").classList.add("on");
+    poll();
+    setInterval(poll, 10000);
+  }
+}, 5000);
+connectWS();
 </script>
 </body>
 </html>

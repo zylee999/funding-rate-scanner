@@ -15,58 +15,87 @@ def calculate_score(
     volume_24h: float,
     max_volume: float,
     oi_delta: float = 0.0,
+    depth_bid: float = 0.0,
+    depth_ask: float = 0.0,
+    target_size: float = 10000.0,
+    volatility_1h: float = 0.0,
 ) -> float:
     """
-    Composite score (0-100) with weighted components:
-    
-    - funding_score (45%): absolute funding rate magnitude
-    - oi_score (20%): OI/MC ratio (crowding risk)
-    - volume_score (10%): relative 24h volume
-    - ls_score (10%): long/short imbalance
-    - time_score (10%): proximity to next funding settlement
-    - delta_score (5%): OI change direction/magnitude (new)
+    Composite score (0-100) with v3 enhancements:
 
-    Higher is more actionable for arbitrage/positioning.
+    Sub-scores:
+      funding_score (40%): absolute funding rate magnitude
+      oi_score      (20%): OI/MC ratio (crowding risk)
+      volume_score  (20%): relative 24h volume
+      ls_score      (20%): long/short imbalance
+
+    Multipliers (applied after weighted sum):
+      Depth penalty:  Φ(Depth) = min((bid+ask)_0.5% / target_size × 10, 1.0)
+                      Reduces score if order book too thin for position size.
+      Volatility penalty: Ψ(σ) = exp(-λ × σ_1h)
+                      Reduces score during high volatility.
+      Settlement urgency: boosts score as settlement approaches.
+
+    References:
+      Section 三 of the system upgrade proposal.
     """
-    # 1. Funding rate (0-1)
+    # ── Sub-scores ──────────────────────────────────────────
     funding_score = min(abs(funding_rate) * 120, 1.0)
-
-    # 2. OI/MC ratio (0-1)
-    oi_score = min(oi_mc_ratio / 3, 1.0)
-
-    # 3. Volume (0-0.5)
+    oi_score = min(oi_mc_ratio / 3, 1.0) if oi_mc_ratio > 0 else 0.0
     vol_score = min(volume_24h / max(max_volume, 1) * 8, 0.5)
-
-    # 4. Long/Short imbalance (0-0.3)
+    
     ls_score = 0.0
     if ls_ratio > 0:
         ls_score = min(abs(ls_ratio - 1) * 0.15, 0.3)
 
-    # 5. Settlement urgency (0-1): closer to settlement = higher weight
-    # 8 hours = 28800 seconds between settlements
-    time_score = 0.0
-    if countdown_sec > 0:
-        time_score = max(0.0, 1.0 - countdown_sec / 28800)
-        # Boost if < 1 hour remaining
-        if countdown_sec < 3600:
-            time_score *= 1.5
-
-    # 6. OI delta (0-0.2): OI change matters
-    delta_score = 0.0
-    if oi_delta != 0:
-        delta_score = min(abs(oi_delta) * 2, 0.2)
-
-    # Weighted sum
-    score = (
-        funding_score * 0.45
+    # Weighted base score
+    base_score = (
+        funding_score * 0.40
         + oi_score * 0.20
-        + vol_score * 0.10
-        + ls_score * 0.10
-        + time_score * 0.10
-        + delta_score * 0.05
-    ) * 100
+        + vol_score * 0.20
+        + ls_score * 0.20
+    )
 
-    return round(score, 1)
+    # ── Depth penalty Φ(Depth) ───────────────────────────────
+    # If the 0.5% depth can't cover 10x the target position, penalize
+    depth_factor = 1.0
+    if depth_bid > 0 and depth_ask > 0:
+        total_depth = depth_bid + depth_ask
+        depth_factor = min(total_depth / (target_size * 10), 1.0)
+        depth_factor = max(depth_factor, 0.1)  # floor at 10%
+
+    # ── Volatility penalty Ψ(σ) ──────────────────────────────
+    # λ = 1.5 sensitivity; σ_1h as decimal (0.05 = 5%)
+    vol_factor = 1.0
+    if volatility_1h > 0:
+        import math
+        lambda_sens = 1.5
+        vol_factor = math.exp(-lambda_sens * volatility_1h)
+        vol_factor = max(vol_factor, 0.15)  # floor at 15%
+
+    # ── Settlement urgency boost ──────────────────────────────
+    time_boost = 1.0
+    if countdown_sec > 0:
+        # Linear: 0% at 8h, up to 30% boost at 0h
+        proximity = max(0.0, 1.0 - countdown_sec / 28800)
+        time_boost = 1.0 + proximity * 0.30
+
+    # ── OI delta adjustment ──────────────────────────────────
+    delta_adj = 1.0
+    if oi_delta != 0:
+        # Positive OI delta + extreme funding = squeeze potential, boost slightly
+        # Negative OI delta = unwinding, reduce
+        if funding_rate > 0 and oi_delta > 0:
+            delta_adj = 1.0 + min(abs(oi_delta) * 2, 0.10)
+        elif funding_rate < 0 and oi_delta < 0:
+            delta_adj = 1.0 + min(abs(oi_delta) * 2, 0.10)
+        else:
+            delta_adj = 1.0 - min(abs(oi_delta), 0.05)
+
+    # ── Final score ──────────────────────────────────────────
+    score = base_score * depth_factor * vol_factor * time_boost * delta_adj * 100
+
+    return round(min(score, 100.0), 1)
 
 
 def get_oi_deltas(symbols: list[str] = None) -> dict[str, float]:
