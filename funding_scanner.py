@@ -149,12 +149,13 @@ fetch_binance_24hr_tickers = _retry(_do_fetch_binance_24hr_tickers)
 
 
 def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
-    """Fetch long/short account ratio. Uses API key auth if available (Binance now requires it)."""
+    """Fetch long/short account ratio. Uses API key auth. Rate-limited to avoid 403."""
     try:
         headers = {}
         api_key = os.environ.get("BINANCE_API_KEY", "")
         if api_key:
             headers["X-MBX-APIKEY"] = api_key
+        time.sleep(0.02)
         resp = _get_session().get(
             BINANCE_LONG_SHORT, params={"symbol": symbol, "period": period, "limit": 1},
             timeout=REQUEST_TIMEOUT, headers=headers
