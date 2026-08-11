@@ -135,7 +135,14 @@ async def index():
     """Serve dashboard HTML."""
     html_path = TEMPLATE_DIR / "dashboard.html"
     if html_path.exists():
-        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            html_path.read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            }
+        )
     return HTMLResponse("<h1>dashboard.html not found</h1>", status_code=404)
 
 
