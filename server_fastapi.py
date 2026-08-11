@@ -182,43 +182,62 @@ async def ws_live(websocket: WebSocket):
 # ── Startup / Shutdown ───────────────────────────────────────
 @app.on_event("startup")
 async def startup():
-    """Start data pipeline with graceful WebSocket → REST fallback."""
-    from ws_feed import fetch_all_rest
+    """Start data pipeline using scan_worker.py (requests-based, reliable)."""
+    import subprocess as sp
 
     logger.info("Starting v3 server...")
+    app.state.rest_only = True
 
-    # Try WebSocket feed; allow 8s to connect, then fall back
-    ws_client = BinanceMarketWS(market_state)
-    app.state.ws_client = ws_client
+    async def scan_loop():
+        """Periodically run scan_worker.py and broadcast results."""
+        worker_path = os.path.join(WORKDIR, "scan_worker.py")
+        await asyncio.sleep(2)  # Brief startup delay
 
-    async def ws_with_fallback():
-        try:
-            await asyncio.wait_for(ws_client.start(), timeout=8)
-            logger.info("WebSocket feed active — real-time mode")
-            # REST enrichment as supplement
-            asyncio.create_task(enrich_periodically(market_state, interval=25))
-        except (asyncio.TimeoutError, asyncio.CancelledError, Exception) as e:
-            logger.warning(f"WebSocket unavailable, switching to REST-only mode ({type(e).__name__})")
-            market_state.mark_disconnected()
-            app.state.rest_only = True
+        while True:
+            try:
+                logger.info("Running scan_worker.py...")
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, worker_path,
+                    stdout=sp.PIPE, stderr=sp.PIPE,
+                    cwd=str(WORKDIR)
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=90
+                )
 
-            # Full REST fetch immediately
-            count = await fetch_all_rest(market_state)
-            logger.info(f"REST initial fetch: {count} pairs")
+                if proc.returncode == 0 and stdout.strip():
+                    data = json.loads(stdout)
+                    if isinstance(data, list) and len(data) > 0:
+                        logger.info(f"Scan complete: {len(data)} pairs")
 
-            # Periodic REST refresh
-            async def rest_loop():
-                while True:
-                    await asyncio.sleep(25)
-                    await fetch_all_rest(market_state)
-            asyncio.create_task(rest_loop())
+                        # Cache to file (for REST API fallback)
+                        cache_file = WORKDIR / "scan_result.json"
+                        cache_file.write_text(json.dumps(data, default=str))
 
-    asyncio.create_task(ws_with_fallback())
+                        # Broadcast via WebSocket
+                        payload = {
+                            "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                            "count": len(data),
+                            "data": data,
+                        }
+                        await manager.broadcast(json.dumps(payload, default=str))
+                        market_state.pair_count = len(data)
+                        market_state.last_update = time.time()
+                    else:
+                        logger.warning(f"Empty scan result")
+                else:
+                    err_msg = stderr.decode()[:200] if stderr else "unknown error"
+                    logger.error(f"scan_worker failed: {err_msg}")
 
-    # Scoring pipeline runs regardless
-    asyncio.create_task(scoring_pipeline())
+            except asyncio.TimeoutError:
+                logger.error("scan_worker timed out")
+            except Exception as e:
+                logger.error(f"Scan loop error: {e}")
 
-    logger.info("Server ready — http://localhost:8080")
+            await asyncio.sleep(25)  # Scan every 25s
+
+    asyncio.create_task(scan_loop())
+    logger.info("Server ready — http://localhost:8080 (REST-based scanning)")
 
 
 @app.on_event("shutdown")

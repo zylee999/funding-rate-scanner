@@ -15,6 +15,17 @@ from typing import Optional
 
 import aiohttp
 import websockets
+import ssl
+
+# SSL context for environments with cert issues
+def _create_ssl_context():
+    """Permissive SSL context."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+_ssl_context = _create_ssl_context()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -99,7 +110,8 @@ class BinanceMarketWS:
                     ping_interval=20,
                     ping_timeout=10,
                     close_timeout=5,
-                    max_size=2 ** 23,  # 8MB max message
+                    max_size=2 ** 23,
+                    ssl=_ssl_context,
                 ) as ws:
                     self._ws = ws
                     self.state.mark_connected()
@@ -135,6 +147,7 @@ class BinanceMarketWS:
         """Parse Binance markPrice@arr message."""
         try:
             data = json.loads(raw)
+            logger.info(f"WS msg received: type={type(data).__name__}, len={len(data) if isinstance(data, list) else 1}")
             if isinstance(data, list):
                 await self.state.update_batch(data)
             elif isinstance(data, dict):
@@ -180,7 +193,7 @@ async def fetch_all_rest(state: MarketState) -> int:
 
     async with aiohttp.ClientSession(
         headers={"User-Agent": "Mozilla/5.0 FundingScanner/3.0"},
-        connector=connector,
+        connector=aiohttp.TCPConnector(limit=30, ssl=False),
         timeout=timeout,
     ) as session:
 
@@ -280,10 +293,9 @@ async def _enrich_once(state: MarketState):
     symbols = [s["symbol"] for s in snapshot]
     logger.info(f"Enriching {len(symbols)} pairs via REST...")
 
-    connector = aiohttp.TCPConnector(limit=20)
     timeout = aiohttp.ClientTimeout(total=30)
 
-    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, ssl=False), timeout=timeout) as session:
         # Fetch open interest for all pairs concurrently
         oi_data = {}
         sem = asyncio.Semaphore(20)
