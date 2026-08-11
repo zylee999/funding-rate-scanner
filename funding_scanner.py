@@ -45,7 +45,7 @@ BINANCE_FUTURES_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_PREMIUM_INDEX = "https://fapi.binance.com/fapi/v1/premiumIndex"
 BINANCE_OPEN_INTEREST = "https://fapi.binance.com/fapi/v1/openInterest"
 BINANCE_TICKER_24HR = "https://fapi.binance.com/fapi/v1/ticker/24hr"
-BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
+BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/topLongShortAccountRatio"
 
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 COINPAPRIKA_API = "https://api.coinpaprika.com/v1"
@@ -148,12 +148,16 @@ def _do_fetch_binance_24hr_tickers() -> dict[str, dict]:
 fetch_binance_24hr_tickers = _retry(_do_fetch_binance_24hr_tickers)
 
 
-def _do_fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
-    """Fetch long/short account ratio. Returns (symbol, ratio). ratio > 1 = more longs."""
+def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
+    """Fetch long/short account ratio. Uses API key auth if available (Binance now requires it)."""
     try:
+        headers = {}
+        api_key = os.environ.get("BINANCE_API_KEY", "")
+        if api_key:
+            headers["X-MBX-APIKEY"] = api_key
         resp = _get_session().get(
             BINANCE_LONG_SHORT, params={"symbol": symbol, "period": period, "limit": 1},
-            timeout=REQUEST_TIMEOUT
+            timeout=REQUEST_TIMEOUT, headers=headers
         )
         resp.raise_for_status()
         data = resp.json()
@@ -163,7 +167,7 @@ def _do_fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple
         pass
     return symbol, 0.0
 
-fetch_binance_long_short_ratio = _retry(_do_fetch_binance_long_short_ratio, max_retries=2)
+# fetch_binance_long_short_ratio is used in ThreadPoolExecutor — no _retry wrapper
 
 
 def fetch_market_caps_coingecko(symbols: list[str]) -> dict[str, float]:

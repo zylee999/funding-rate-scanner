@@ -1,3 +1,13 @@
+# Load .env for API keys
+import os as _os
+_env_file = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+if _os.path.exists(_env_file):
+    for _line in open(_env_file).read().splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            _os.environ.setdefault(_k.strip(), _v.strip())
+
 """Standalone scanner — outputs only JSON to stdout (Rich console goes to stderr)."""
 import json, os, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
