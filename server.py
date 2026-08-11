@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Dead-simple static server — no threads, no subprocess, never crashes."""
-import json, csv, io, os
+"""Static server with background scan worker."""
+import json, csv, io, os, subprocess, sys, threading, time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 WORKDIR = os.path.dirname(os.path.abspath(__file__))
@@ -11,6 +11,46 @@ def load_data():
             return json.load(f)
     except:
         return []
+
+_scan_lock = threading.Lock()
+_last_scan_time = 0
+
+def run_scan_background():
+    """Run scan worker in background, update scan_result.json.
+    Tries async_worker first (faster), falls back to sync worker."""
+    global _last_scan_time
+    with _scan_lock:
+        now = time.time()
+        if now - _last_scan_time < 30:
+            return  # debounce: max one scan per 30s
+        _last_scan_time = now
+
+    out_file = os.path.join(WORKDIR, "scan_result.json")
+    workers = [
+        (os.path.join(WORKDIR, "async_worker.py"), "async"),
+        (os.path.join(WORKDIR, "scan_worker.py"), "sync"),
+    ]
+
+    for worker_path, label in workers:
+        if not os.path.exists(worker_path):
+            continue
+        try:
+            result = subprocess.run(
+                [sys.executable, worker_path],
+                capture_output=True, text=True, timeout=120,
+                cwd=WORKDIR
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                with open(out_file, "w") as f:
+                    f.write(result.stdout.strip())
+                return
+            elif result.stderr:
+                print(f"[server] {label} worker stderr: {result.stderr[:200]}", file=sys.stderr)
+        except Exception as e:
+            print(f"[server] {label} worker failed: {e}", file=sys.stderr)
+
+    print("[server] all workers failed", file=sys.stderr)
+
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -40,6 +80,18 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/api/latest":
                 data = load_data()
                 self._json({"data":data,"count":len(data),"scan_time":""})
+            elif self.path == "/api/scan" and self.command == "POST":
+                t = threading.Thread(target=run_scan_background, daemon=True)
+                t.start()
+                self._json({"status": "scanning"})
+            elif self.path == "/api/scan" and self.command == "GET":
+                self._json({"status": "use POST to trigger scan"})
+            elif self.path == "/health":
+                last = 0
+                p = os.path.join(WORKDIR, "scan_result.json")
+                if os.path.exists(p):
+                    last = os.path.getmtime(p)
+                self._json({"status": "ok", "last_scan": last})
             elif self.path == "/api/export/csv":
                 data = load_data()
                 buf = io.StringIO()

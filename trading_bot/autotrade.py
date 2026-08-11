@@ -9,13 +9,34 @@ Core formula: Nominal Position = (Balance × Risk%) / Stop Loss%
 
 import json, os, sys, time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import ccxt
 import requests
 
 # ── Config ─────────────────────────────────────────────────
-API_KEY = "REMOVED_ROTATE_KEY"
-API_SECRET = "REMOVED_ROTATE_SECRET"
+
+def _load_env():
+    """Load .env file from project root or trading_bot dir."""
+    env_file = None
+    candidates = [
+        Path(__file__).parent / ".env",
+        Path(__file__).parent.parent / ".env",
+    ]
+    for p in candidates:
+        if p.exists():
+            env_file = p
+            break
+    if env_file:
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+_load_env()
+API_KEY = os.environ.get("BINANCE_API_KEY", "")
+API_SECRET = os.environ.get("BINANCE_API_SECRET", "")
 
 WORKDIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(WORKDIR, "state.json")

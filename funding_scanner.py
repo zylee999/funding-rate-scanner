@@ -71,6 +71,26 @@ class CoinData:
     oi_mc_ratio: float = 0.0
 
 
+# ── Retry utility ──────────────────────────────────────────
+def _retry(func, max_retries=3, base_delay=1.0):
+    """Retry wrapper with exponential backoff for HTTP calls."""
+    import functools
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        last_err = None
+        for attempt in range(max_retries + 1):
+            try:
+                return func(*args, **kwargs)
+            except Exception as e:
+                last_err = e
+                if attempt < max_retries:
+                    delay = base_delay * (2 ** attempt)
+                    console.print(f"[yellow]  ⚠ {func.__name__} attempt {attempt+1} failed, retrying in {delay:.1f}s...[/yellow]")
+                    time.sleep(delay)
+        raise last_err
+    return wrapper
+
+
 # ── API Layer ──────────────────────────────────────────────
 def _get_session() -> requests.Session:
     s = requests.Session()
@@ -78,7 +98,7 @@ def _get_session() -> requests.Session:
     return s
 
 
-def fetch_binance_usdt_symbols() -> list[str]:
+def _do_fetch_binance_usdt_symbols() -> list[str]:
     """Return all USDT perpetual futures symbols from Binance."""
     resp = _get_session().get(BINANCE_FUTURES_INFO, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
@@ -93,15 +113,19 @@ def fetch_binance_usdt_symbols() -> list[str]:
             symbols.append(s["symbol"])
     return sorted(symbols)
 
+fetch_binance_usdt_symbols = _retry(_do_fetch_binance_usdt_symbols)
 
-def fetch_binance_premium_index() -> dict[str, dict]:
+
+def _do_fetch_binance_premium_index() -> dict[str, dict]:
     """Fetch funding rate + mark price for all symbols in one call."""
     resp = _get_session().get(BINANCE_PREMIUM_INDEX, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     return {item["symbol"]: item for item in resp.json()}
 
+fetch_binance_premium_index = _retry(_do_fetch_binance_premium_index)
 
-def fetch_binance_open_interest(symbol: str) -> tuple[str, float]:
+
+def _do_fetch_binance_open_interest(symbol: str) -> tuple[str, float]:
     """Fetch open interest in USD for a single symbol. Returns (symbol, oi_value)."""
     try:
         resp = _get_session().get(
@@ -112,15 +136,19 @@ def fetch_binance_open_interest(symbol: str) -> tuple[str, float]:
     except Exception:
         return symbol, 0.0
 
+fetch_binance_open_interest = _retry(_do_fetch_binance_open_interest, max_retries=2)
 
-def fetch_binance_24hr_tickers() -> dict[str, dict]:
+
+def _do_fetch_binance_24hr_tickers() -> dict[str, dict]:
     """Fetch 24hr ticker data for volume and price change."""
     resp = _get_session().get(BINANCE_TICKER_24HR, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     return {item["symbol"]: item for item in resp.json()}
 
+fetch_binance_24hr_tickers = _retry(_do_fetch_binance_24hr_tickers)
 
-def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
+
+def _do_fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
     """Fetch long/short account ratio. Returns (symbol, ratio). ratio > 1 = more longs."""
     try:
         resp = _get_session().get(
@@ -134,6 +162,8 @@ def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str
     except Exception:
         pass
     return symbol, 0.0
+
+fetch_binance_long_short_ratio = _retry(_do_fetch_binance_long_short_ratio, max_retries=2)
 
 
 def fetch_market_caps_coingecko(symbols: list[str]) -> dict[str, float]:

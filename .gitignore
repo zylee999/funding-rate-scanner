@@ -16,3 +16,15 @@ test.html
 web_server.py
 *.jpg
 *.txt
+
+# Environment / secrets
+.env
+
+# Runtime data
+funding_history.db
+alert_state.json
+trading_bot/state.json
+trading_bot/.env
+
+# Docker volumes
+data/
