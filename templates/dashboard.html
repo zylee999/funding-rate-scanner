@@ -1,13 +1,13 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-theme="dark">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>Funding Rate Scanner</title>
+<meta charset="UTF-8"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Funding Rate Scanner v3.1</title>
 <style>
 :root{--bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--border:#30363d;--text:#c9d1d9;--text2:#8b949e;--green:#3fb950;--red:#f85149;--yellow:#d2991d;--cyan:#58a6ff;--accent:#f0883e;--font:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace}
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:var(--bg);color:var(--text);font-family:var(--font);font-size:12px;line-height:1.4}
-header{background:var(--bg2);border-bottom:1px solid var(--border);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;flex-wrap:wrap;gap:4px}
+header{background:var(--bg2);border-bottom:1px solid var(--border);padding:6px 12px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;flex-wrap:wrap;gap:2px}
 header h1{font-size:13px;font-weight:600;color:var(--cyan);display:flex;align-items:center;gap:6px}
 header h1 .dot{width:7px;height:7px;background:var(--green);border-radius:50%}
 .status{display:flex;align-items:center;gap:12px;font-size:11px;flex-wrap:wrap}
@@ -61,6 +61,7 @@ td.sym .pin.on{opacity:1;color:var(--accent)}
     <span><span data-i18n="pairs">交易对</span>: <b id="cnt">0</b></span>
     <span style="font-size:10px;color:var(--text2)"><span data-i18n="updated">更新</span>: <span id="time">--</span></span>
   </div>
+  <div id="v3info" style="font-size:10px;color:var(--text2);display:flex;gap:12px;flex-wrap:wrap;width:100%;padding-top:4px;border-top:1px solid var(--border);margin-top:4px"></div>
   <div class="controls">
     <button class="lang-btn" onclick="toggleLang()">EN</button>
     <input id="search" data-i18n-placeholder="search_placeholder" placeholder="搜索币种..." oninput="render()">
@@ -87,7 +88,7 @@ td.sym .pin.on{opacity:1;color:var(--accent)}
   </div>
 </header>
 <div class="bar" id="bar"></div>
-<div id="v3info" style="background:var(--bg2);border-bottom:1px solid var(--border);padding:3px 12px;font-size:10px;color:var(--text2);display:flex;gap:16px;flex-wrap:wrap"></div>
+
 <main>
   <div id="loading"><div class="spin"></div><div><span data-i18n="scanning">正在扫描 Binance 合约数据...</span></div></div>
   <div id="empty" style="display:none"><div><span data-i18n="no_data">暂无数据 — 点击 ↻ 扫描 开始</span></div></div>
@@ -225,7 +226,8 @@ function update(arr,time){
   var hi=data.filter(function(c){return c.score>=60}).length;
   var ex=data.filter(function(c){return Math.abs(c.funding_rate||0)>=0.005}).length;
   var oiEx=data.filter(function(c){return c.oi_mc_ratio>=2}).length;
-  document.getElementById('v3info').innerHTML='<span>⚡ 高评分(≥60): <b style="color:var(--accent)">'+hi+'</b></span><span>🔥 极端费率(≥0.5%): <b style="color:var(--red)">'+ex+'</b></span><span>💥 OI/MC≥200%: <b style="color:var(--red)">'+oiEx+'</b></span><span style="color:var(--text2)">推送: '+(wsMode?'WebSocket 实时':'REST 轮询')+'</span><span style="color:var(--text2)">评分: v3 (深度+波动率)</span>';
+  var vi=document.getElementById('v3info');
+  if(vi) vi.innerHTML='<span>⚡ 高评分(≥60): <b style="color:var(--accent)">'+hi+'</b></span><span>🔥 极端费率(≥0.5%): <b style="color:var(--red)">'+ex+'</b></span><span>💥 OI/MC≥200%: <b style="color:var(--red)">'+oiEx+'</b></span><span style="color:var(--text2)">推送: '+(wsMode?'WebSocket 实时':'REST 轮询')+'</span><span style="color:var(--text2)">评分: v3</span>';
   render();updateBar();
 }
 async function poll(){try{var r=await fetch('/api/latest');var j=await r.json();if(auto)update(j.data||[],j.scan_time||'');}catch(e){}}
