@@ -170,6 +170,107 @@ async def enrich_periodically(state: MarketState, interval: int = 30):
         await asyncio.sleep(interval)
 
 
+
+async def fetch_all_rest(state: MarketState) -> int:
+    """Full REST data pull — used when WebSocket is unavailable.
+    Returns number of pairs fetched.
+    """
+    connector = aiohttp.TCPConnector(limit=30)
+    timeout = aiohttp.ClientTimeout(total=60, connect=10)
+
+    async with aiohttp.ClientSession(
+        headers={"User-Agent": "Mozilla/5.0 FundingScanner/3.0"},
+        connector=connector,
+        timeout=timeout,
+    ) as session:
+
+        # Phase 1: Fetch symbols + premium index + 24hr tickers concurrently
+        async def get_json(url, params=None):
+            try:
+                async with session.get(url, params=params) as resp:
+                    if resp.status == 200:
+                        return await resp.json()
+            except Exception:
+                pass
+            return None
+
+        logger.info("REST full fetch: symbols + premium + tickers...")
+        exchange_info, premium_data, ticker_data = await asyncio.gather(
+            get_json("https://fapi.binance.com/fapi/v1/exchangeInfo"),
+            get_json("https://fapi.binance.com/fapi/v1/premiumIndex"),
+            get_json("https://fapi.binance.com/fapi/v1/ticker/24hr"),
+        )
+
+        if not premium_data:
+            logger.error("REST fetch failed: no premium data")
+            return 0
+
+        # Filter USDT perpetuals
+        symbols = []
+        if exchange_info:
+            for s in exchange_info.get("symbols", []):
+                if (s.get("quoteAsset") == "USDT"
+                        and s.get("contractType") == "PERPETUAL"
+                        and s.get("status") == "TRADING"):
+                    symbols.append(s["symbol"])
+
+        premium_map = {item["symbol"]: item for item in (premium_data or [])}
+        ticker_map = {item["symbol"]: item for item in (ticker_data or [])}
+        if not symbols:
+            symbols = sorted(premium_map.keys())
+
+        # Phase 2: OI for all pairs (batched, limited concurrency)
+        logger.info(f"REST full fetch: OI for {len(symbols)} pairs...")
+        sem = asyncio.Semaphore(30)
+        oi_map = {}
+
+        async def fetch_oi(sym):
+            async with sem:
+                try:
+                    async with session.get(
+                        "https://fapi.binance.com/fapi/v1/openInterest",
+                        params={"symbol": sym}
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            oi_map[sym] = float(d.get("openInterest", 0) or 0)
+                except Exception:
+                    pass
+
+        await asyncio.gather(*[fetch_oi(s) for s in symbols])
+
+        # Phase 3: Build state
+        now_ms = int(time.time() * 1000)
+        async with state._lock:
+            for sym in symbols:
+                p = premium_map.get(sym, {})
+                t = ticker_map.get(sym, {})
+                ft = int(p.get("nextFundingTime", 0) or 0)
+                cd_sec = max(0, (ft - now_ms) // 1000) if ft > 0 else 0
+                h, m = cd_sec // 3600, (cd_sec % 3600) // 60
+
+                state.data[sym] = {
+                    "symbol": sym,
+                    "mark_price": float(p.get("markPrice", 0) or 0),
+                    "funding_rate": float(p.get("lastFundingRate", 0) or 0),
+                    "funding_rate_pct": round(float(p.get("lastFundingRate", 0) or 0) * 100, 4),
+                    "next_funding_time": ft,
+                    "open_interest_usd": oi_map.get(sym, 0),
+                    "volume_24h": float(t.get("quoteVolume", 0) or 0),
+                    "price_change_pct": round(float(t.get("priceChangePercent", 0) or 0), 2),
+                    "countdown_sec": cd_sec,
+                    "countdown": f"{h}h{m:02d}m" if cd_sec > 0 else "--",
+                    "apr": round(float(p.get("lastFundingRate", 0) or 0) * 3 * 365 * 100, 1),
+                    "updated_at": time.time(),
+                }
+            state.last_update = time.time()
+            state.pair_count = len(state.data)
+            state.is_connected = True  # REST mode is "connected"
+
+    logger.info(f"REST full fetch done: {state.pair_count} pairs")
+    return state.pair_count
+
+
 async def _enrich_once(state: MarketState):
     """One cycle of REST enrichment."""
     snapshot = await state.get_snapshot()

@@ -182,21 +182,43 @@ async def ws_live(websocket: WebSocket):
 # ── Startup / Shutdown ───────────────────────────────────────
 @app.on_event("startup")
 async def startup():
-    """Start WebSocket feed + enrichment + scoring pipeline."""
+    """Start data pipeline with graceful WebSocket → REST fallback."""
+    from ws_feed import fetch_all_rest
+
     logger.info("Starting v3 server...")
 
-    # Start WebSocket data feed
+    # Try WebSocket feed; allow 8s to connect, then fall back
     ws_client = BinanceMarketWS(market_state)
     app.state.ws_client = ws_client
-    asyncio.create_task(ws_client.start())
 
-    # Start REST enrichment
-    asyncio.create_task(enrich_periodically(market_state, interval=25))
+    async def ws_with_fallback():
+        try:
+            await asyncio.wait_for(ws_client.start(), timeout=8)
+            logger.info("WebSocket feed active — real-time mode")
+            # REST enrichment as supplement
+            asyncio.create_task(enrich_periodically(market_state, interval=25))
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception) as e:
+            logger.warning(f"WebSocket unavailable, switching to REST-only mode ({type(e).__name__})")
+            market_state.mark_disconnected()
+            app.state.rest_only = True
 
-    # Start scoring + broadcast pipeline
+            # Full REST fetch immediately
+            count = await fetch_all_rest(market_state)
+            logger.info(f"REST initial fetch: {count} pairs")
+
+            # Periodic REST refresh
+            async def rest_loop():
+                while True:
+                    await asyncio.sleep(25)
+                    await fetch_all_rest(market_state)
+            asyncio.create_task(rest_loop())
+
+    asyncio.create_task(ws_with_fallback())
+
+    # Scoring pipeline runs regardless
     asyncio.create_task(scoring_pipeline())
 
-    logger.info("Server ready — WebSocket + FastAPI + real-time scoring active")
+    logger.info("Server ready — http://localhost:8080")
 
 
 @app.on_event("shutdown")
