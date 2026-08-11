@@ -18,8 +18,17 @@ def fmt_mc(v):
     return f'${v/1e3:.1f}K'
 
 def get_scanner_data():
-    return requests.get(URL, timeout=10).json()['data']
-
+    try:
+        r = requests.get(URL, timeout=10)
+        return r.json()["data"]
+    except Exception:
+        import os as _os, json as _json
+        cache = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_result.json")
+        try:
+            with open(cache) as f:
+                return _json.load(f)
+        except Exception:
+            return []
 def get_klines(symbol):
     r4 = requests.get(f"{KLINES_4H}&symbol={symbol}", timeout=10)
     r1 = requests.get(f"{KLINES_1H}&symbol={symbol}", timeout=10)
@@ -180,23 +189,38 @@ def refresh_scanner():
     import subprocess, os as _os
     worker = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_worker.py")
     cache = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_result.json")
-    # Skip if cache is fresh (< 30 min)
     try:
         if _os.path.exists(cache):
             age = time.time() - _os.path.getmtime(cache)
             if age < 1800:
-                return True
+                # Verify file is valid
+                try:
+                    with open(cache) as f:
+                        json.load(f)
+                    return True
+                except:
+                    pass
     except:
         pass
     try:
         result = subprocess.run([sys.executable, worker],
             capture_output=True, text=True, timeout=180,
             cwd=_os.path.dirname(_os.path.abspath(__file__)))
-        data = json.loads(result.stdout)
-        if isinstance(data, list):
-            with open(cache, "w") as f:
-                json.dump(data, f)
-            return True
+        # Try to parse just the JSON portion (last line or entire stdout)
+        stdout = result.stdout.strip()
+        if stdout:
+            # Find the last valid JSON object/array
+            for line in reversed(stdout.split('\n')):
+                line = line.strip()
+                if line and (line[0] == '[' or line[0] == '{'):
+                    try:
+                        data = json.loads(line)
+                        if isinstance(data, list):
+                            with open(cache, "w") as f:
+                                json.dump(data, f)
+                            return True
+                    except:
+                        pass
     except Exception as e:
         sys.stderr.write(f"Scan refresh error: {e}\n")
     return False

@@ -84,6 +84,6 @@ try:
 
     # Sort by score descending
     result.sort(key=lambda x: x["score"], reverse=True)
-    print(json.dumps(result))
+    sys.stdout.write(json.dumps(result) + "\n")
 except Exception as e:
-    print(json.dumps({"error": str(e)}))
+    sys.stdout.write(json.dumps({"error": str(e)}) + "\n")
