@@ -1,10 +1,92 @@
 #!/usr/bin/env python3
 """
-Shared scoring module for funding rate scanner.
-Both sync and async workers use the same formula.
+Shared scoring module v4 — DBS directional bias scoring.
+
+Replaces the naive |funding_rate| scoring with a directional bias score
+that distinguishes strong momentum (dangerous to fade) from momentum
+exhaustion (high-probability funding arbitrage).
+
+DBS ∈ [-1, 1]
+  +1 = extremely bullish (never short)
+  -1 = extremely bearish (never long)
+  |DBS| < 0.3 = neutral regime where funding arbitrage is valid
 """
+import math
 import sys
-from typing import Optional
+
+
+def calculate_dbs(
+    funding_rate: float,
+    oi_zscore: float = 0.0,
+    lsr_deviation: float = 0.0,
+) -> float:
+    """
+    Directional Bias Score.
+
+    DBS = 0.5·tanh(F/0.001) + 0.3·sign(F)·sigmoid(ΔOI_norm) - 0.2·tanh(ΔLSR)
+
+    - Funding term: positive funding = bullish pressure
+    - OI term: OI inflow reinforces the prevailing direction
+    - LSR term: crowd positioning deviation (retail long crowding reduces bullish bias)
+    """
+    F = funding_rate
+    dOI = oi_zscore
+    dLSR = lsr_deviation
+
+    term1 = 0.5 * math.tanh(F / 0.001) if F != 0 else 0.0
+    sigmoid_oi = 1.0 / (1.0 + math.exp(-dOI)) if dOI != 0 else 0.5
+    term2 = 0.3 * (1.0 if F >= 0 else -1.0) * sigmoid_oi
+    term3 = -0.2 * math.tanh(dLSR)
+
+    dbs = term1 + term2 + term3
+    return round(max(-1.0, min(1.0, dbs)), 4)
+
+
+def classify_market_state(
+    funding_rate: float,
+    oi_zscore: float = 0.0,
+    lsr_deviation: float = 0.0,
+) -> str:
+    """
+    Classify market microstructure into A/B/C/D/neutral.
+
+    A: strong long drive  — F >> 0, ΔOI > 1.5, ΔLSR < -1  → forbid short
+    B: short hedging      — F << 0, ΔOI > 1.5, ΔLSR > 1   → forbid long
+    C: long exhaustion    — F >> 0, ΔOI < 0, ΔLSR > 0.5   → high-prob short arbitrage
+    D: short exhaustion   — F << 0, ΔOI < 0, ΔLSR < -0.5  → high-prob long arbitrage
+    """
+    F = funding_rate
+    dOI = oi_zscore
+    dLSR = lsr_deviation
+
+    if F > 0.0005 and dOI > 1.5 and dLSR < -1.0:
+        return "A"
+    if F < -0.0005 and dOI > 1.5 and dLSR > 1.0:
+        return "B"
+    if F > 0.0005 and dOI < 0 and dLSR > 0.5:
+        return "C"
+    if F < -0.0005 and dOI < 0 and dLSR < -0.5:
+        return "D"
+    return "N"
+
+
+def _state_penalty(state: str, funding_rate: float) -> float:
+    """Multiplier on arbitrage score based on market state.
+
+    A/B: dangerous to fade — heavily penalize arbitrage signal.
+    C/D: exhaustion regime — slight boost.
+    N: neutral — no adjustment.
+    """
+    if state == "A":
+        # Long drive: if user would short against it, penalize hard.
+        return 0.15 if funding_rate > 0 else 0.7
+    if state == "B":
+        return 0.15 if funding_rate < 0 else 0.7
+    if state == "C":
+        return 1.15 if funding_rate > 0 else 0.8
+    if state == "D":
+        return 1.15 if funding_rate < 0 else 0.8
+    return 1.0
 
 
 def calculate_score(
@@ -19,36 +101,28 @@ def calculate_score(
     depth_ask: float = 0.0,
     target_size: float = 10000.0,
     volatility_1h: float = 0.0,
-) -> float:
+    oi_zscore: float = 0.0,
+    lsr_deviation: float = 0.0,
+) -> tuple[float, str, float]:
     """
-    Composite score (0-100) with v3 enhancements:
+    Composite score with DBS state gating.
 
-    Sub-scores:
-      funding_score (40%): absolute funding rate magnitude
-      oi_score      (20%): OI/MC ratio (crowding risk)
-      volume_score  (20%): relative 24h volume
-      ls_score      (20%): long/short imbalance
-
-    Multipliers (applied after weighted sum):
-      Depth penalty:  Φ(Depth) = min((bid+ask)_0.5% / target_size × 10, 1.0)
-                      Reduces score if order book too thin for position size.
-      Volatility penalty: Ψ(σ) = exp(-λ × σ_1h)
-                      Reduces score during high volatility.
-      Settlement urgency: boosts score as settlement approaches.
-
-    References:
-      Section 三 of the system upgrade proposal.
+    Returns (score, market_state, dbs_value).
+    score ∈ [0, 100]; state ∈ {A,B,C,D,N}; dbs ∈ [-1,1].
     """
+    # DBS + market state
+    dbs = calculate_dbs(funding_rate, oi_zscore, lsr_deviation)
+    state = classify_market_state(funding_rate, oi_zscore, lsr_deviation)
+
     # ── Sub-scores ──────────────────────────────────────────
     funding_score = min(abs(funding_rate) * 120, 1.0)
     oi_score = min(oi_mc_ratio / 3, 1.0) if oi_mc_ratio > 0 else 0.0
     vol_score = min(volume_24h / max(max_volume, 1) * 8, 0.5)
-    
+
     ls_score = 0.0
     if ls_ratio > 0:
         ls_score = min(abs(ls_ratio - 1) * 0.15, 0.3)
 
-    # Weighted base score
     base_score = (
         funding_score * 0.40
         + oi_score * 0.20
@@ -56,35 +130,28 @@ def calculate_score(
         + ls_score * 0.20
     )
 
-    # ── Depth penalty Φ(Depth) ───────────────────────────────
-    # If the 0.5% depth can't cover 10x the target position, penalize
+    # ── Depth penalty Φ(Depth) ──────────────────────────────
     depth_factor = 1.0
     if depth_bid > 0 and depth_ask > 0:
         total_depth = depth_bid + depth_ask
         depth_factor = min(total_depth / (target_size * 10), 1.0)
-        depth_factor = max(depth_factor, 0.1)  # floor at 10%
+        depth_factor = max(depth_factor, 0.1)
 
-    # ── Volatility penalty Ψ(σ) ──────────────────────────────
-    # λ = 1.5 sensitivity; σ_1h as decimal (0.05 = 5%)
+    # ── Volatility penalty Ψ(σ) ─────────────────────────────
     vol_factor = 1.0
     if volatility_1h > 0:
-        import math
-        lambda_sens = 1.5
-        vol_factor = math.exp(-lambda_sens * volatility_1h)
-        vol_factor = max(vol_factor, 0.15)  # floor at 15%
+        vol_factor = math.exp(-1.5 * volatility_1h)
+        vol_factor = max(vol_factor, 0.15)
 
-    # ── Settlement urgency boost ──────────────────────────────
+    # ── Settlement urgency ──────────────────────────────────
     time_boost = 1.0
     if countdown_sec > 0:
-        # Linear: 0% at 8h, up to 30% boost at 0h
         proximity = max(0.0, 1.0 - countdown_sec / 28800)
         time_boost = 1.0 + proximity * 0.30
 
-    # ── OI delta adjustment ──────────────────────────────────
+    # ── OI delta adjustment ─────────────────────────────────
     delta_adj = 1.0
     if oi_delta != 0:
-        # Positive OI delta + extreme funding = squeeze potential, boost slightly
-        # Negative OI delta = unwinding, reduce
         if funding_rate > 0 and oi_delta > 0:
             delta_adj = 1.0 + min(abs(oi_delta) * 2, 0.10)
         elif funding_rate < 0 and oi_delta < 0:
@@ -92,10 +159,28 @@ def calculate_score(
         else:
             delta_adj = 1.0 - min(abs(oi_delta), 0.05)
 
-    # ── Final score ──────────────────────────────────────────
-    score = base_score * depth_factor * vol_factor * time_boost * delta_adj * 100
+    # ── DBS regime gate ─────────────────────────────────────
+    # If |DBS| extreme, this is not a clean arbitrage setup.
+    dbs_factor = 1.0
+    if abs(dbs) > 0.6:
+        dbs_factor = 0.25
+    elif abs(dbs) > 0.3:
+        dbs_factor = 0.5
 
-    return round(min(score, 100.0), 1)
+    state_penalty = _state_penalty(state, funding_rate)
+
+    score = (
+        base_score
+        * depth_factor
+        * vol_factor
+        * time_boost
+        * delta_adj
+        * dbs_factor
+        * state_penalty
+        * 100
+    )
+
+    return round(min(score, 100.0), 1), state, dbs
 
 
 def get_oi_deltas(symbols: list[str] = None) -> dict[str, float]:

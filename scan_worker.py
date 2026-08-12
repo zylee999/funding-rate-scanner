@@ -77,8 +77,18 @@ try:
         # OI delta
         oi_delta = oi_deltas.get(c.symbol, 0.0)
 
-        # Composite score using shared module
-        score = calculate_score(
+        # DBS inputs: OI z-score and LSR deviation from history
+        oi_z = 0.0
+        lsr_dev = 0.0
+        try:
+            import history
+            oi_z = history.get_oi_zscore(c.symbol, c.open_interest_usd)
+            lsr_dev = history.get_lsr_deviation(c.symbol, ls_ratio)
+        except Exception:
+            pass
+
+        # Composite score using shared module (v4: returns score, state, dbs)
+        score, market_state, dbs = calculate_score(
             funding_rate=c.funding_rate,
             oi_mc_ratio=c.oi_mc_ratio,
             ls_ratio=ls_ratio,
@@ -86,6 +96,8 @@ try:
             volume_24h=c.volume_24h,
             max_volume=max_vol,
             oi_delta=oi_delta,
+            oi_zscore=oi_z,
+            lsr_deviation=lsr_dev,
         )
 
         result.append({
@@ -103,6 +115,8 @@ try:
             "apr": round(apr, 1),
             "ls_ratio": round(ls_ratio, 2) if ls_ratio > 0 else None,
             "score": score,
+            "market_state": market_state,
+            "dbs": dbs,
             "oi_delta": oi_delta if oi_delta else None,
         })
 

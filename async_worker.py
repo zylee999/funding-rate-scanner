@@ -232,22 +232,28 @@ async def scan_async():
             "apr": round(apr, 1),
             "ls_ratio": round(ls, 2) if ls > 0 else None,
             "oi_delta": oi_delta if oi_delta else None,
-            "_funding_rate": funding_rate,
-            "_oi_mc_ratio": oi_mc_ratio,
-            "_oi_delta": oi_delta,
+            "_fr": funding_rate, "_oi_mc": oi_mc_ratio, "_od": oi_delta, "_ls": ls, "_oi": oi,
         })
 
-    # Post-process: compute final scores with max_vol
+    # Post-process: compute DBS-powered scores with max_vol
+    import history
     for r in result:
-        r["score"] = calculate_score(
-            funding_rate=r.pop("_funding_rate"),
-            oi_mc_ratio=r.pop("_oi_mc_ratio"),
+        oi_z = history.get_oi_zscore(r["symbol"], r.pop("_oi"))
+        lsr_dev = history.get_lsr_deviation(r["symbol"], r.pop("_ls"))
+        score, state, dbs = calculate_score(
+            funding_rate=r.pop("_fr"),
+            oi_mc_ratio=r.pop("_oi_mc"),
             ls_ratio=r.get("ls_ratio") or 0,
             countdown_sec=r["countdown_sec"],
             volume_24h=r["volume_24h"],
             max_volume=max_vol,
-            oi_delta=r.pop("_oi_delta", 0.0),
+            oi_delta=r.pop("_od", 0.0),
+            oi_zscore=oi_z,
+            lsr_deviation=lsr_dev,
         )
+        r["score"] = score
+        r["market_state"] = state
+        r["dbs"] = dbs
 
     result.sort(key=lambda x: x["score"], reverse=True)
     elapsed = time.time() - t0

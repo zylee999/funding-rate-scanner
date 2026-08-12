@@ -212,6 +212,56 @@ def get_oi_delta(symbol: str) -> float:
     return changes.get(symbol, 0.0)
 
 
+
+# ── DBS support: historical series for z-scores ─────────────
+def get_symbol_series(symbol: str, field: str = "open_interest_usd", limit: int = 50) -> list[float]:
+    """Get a time series of a numeric field for one symbol (oldest → newest)."""
+    conn = sqlite3.connect(str(DB_PATH))
+    rows = conn.execute(
+        f"""
+        SELECT sn.{field}
+        FROM snapshots sn
+        JOIN scans s ON sn.scan_id = s.id
+        WHERE sn.symbol = ?
+        ORDER BY s.scanned_at ASC
+        LIMIT ?
+        """,
+        (symbol, limit)
+    ).fetchall()
+    conn.close()
+    values = []
+    for (v,) in rows:
+        if v is not None:
+            try:
+                values.append(float(v))
+            except (TypeError, ValueError):
+                pass
+    return values
+
+
+def get_oi_zscore(symbol: str, current_oi: float, lookback: int = 20) -> float:
+    """Z-score of current OI vs recent history. >1.5 = significant inflow."""
+    series = get_symbol_series(symbol, "open_interest_usd", lookback)
+    if len(series) < 5 or current_oi <= 0:
+        return 0.0
+    import statistics
+    mu = statistics.mean(series)
+    sigma = statistics.stdev(series) if len(series) > 1 else 0.0
+    if sigma <= 0:
+        return 0.0
+    return (current_oi - mu) / sigma
+
+
+def get_lsr_deviation(symbol: str, current_lsr: float, lookback: int = 20) -> float:
+    """Deviation of current LSR from historical median. < -1 = crowd shorting, > 1 = crowd longing."""
+    series = get_symbol_series(symbol, "ls_ratio", lookback)
+    if len(series) < 5 or current_lsr <= 0:
+        return 0.0
+    import statistics
+    med = statistics.median(series)
+    return current_lsr - med
+
+
 def get_stats():
     """Return summary stats for the dashboard."""
     conn = sqlite3.connect(str(DB_PATH))
