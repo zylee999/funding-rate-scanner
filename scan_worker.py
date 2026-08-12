@@ -36,12 +36,14 @@ try:
     _sys.stderr.write("  Binance: fetching long/short ratios (parallel)...\n")
     symbol_to_coin = {c.symbol: c for c in coins}
     ls_results = {}
-    with ThreadPoolExecutor(max_workers=30) as executor:
+    # Rate-limited: max 3 concurrent L/S requests to avoid 403 IP ban
+    with ThreadPoolExecutor(max_workers=15) as executor:
         futures = {executor.submit(fetch_binance_long_short_ratio, c.symbol, "5m"): c.symbol for c in coins}
         for future in as_completed(futures):
             try:
                 sym, ratio = future.result()
-                ls_results[sym] = ratio
+                if ratio > 0:
+                    ls_results[sym] = ratio
             except:
                 pass
 

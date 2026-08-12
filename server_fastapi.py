@@ -82,6 +82,21 @@ async def scoring_pipeline():
         try:
             snapshot = await market_state.get_snapshot()
             if not snapshot:
+                # No in-memory data yet — broadcast last cached scan so dashboard isn't blank
+                try:
+                    cache_file = WORKDIR / "scan_result.json"
+                    if cache_file.exists():
+                        cached = json.loads(cache_file.read_text())
+                        if isinstance(cached, list) and len(cached) > 0:
+                            payload = {
+                                "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                                "count": len(cached),
+                                "data": cached,
+                                "cached": True,
+                            }
+                            await manager.broadcast(json.dumps(payload, default=str))
+                except Exception as e:
+                    logger.error(f"Cached broadcast error: {e}")
                 await asyncio.sleep(2)
                 continue
 
@@ -209,7 +224,7 @@ async def startup():
                     cwd=str(WORKDIR)
                 )
                 stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=90
+                    proc.communicate(), timeout=120
                 )
 
                 if proc.returncode == 0 and stdout.strip():
@@ -241,7 +256,7 @@ async def startup():
             except Exception as e:
                 logger.error(f"Scan loop error: {e}")
 
-            await asyncio.sleep(25)  # Scan every 25s
+            await asyncio.sleep(3600)  # Scan every hour (avoid Binance L/S rate limit)
 
     asyncio.create_task(scan_loop())
     logger.info("Server ready — http://localhost:8080 (REST-based scanning)")

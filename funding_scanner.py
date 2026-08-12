@@ -45,7 +45,7 @@ BINANCE_FUTURES_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_PREMIUM_INDEX = "https://fapi.binance.com/fapi/v1/premiumIndex"
 BINANCE_OPEN_INTEREST = "https://fapi.binance.com/fapi/v1/openInterest"
 BINANCE_TICKER_24HR = "https://fapi.binance.com/fapi/v1/ticker/24hr"
-BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/topLongShortAccountRatio"
+BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
 
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 COINPAPRIKA_API = "https://api.coinpaprika.com/v1"
