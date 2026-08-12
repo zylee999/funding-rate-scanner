@@ -47,6 +47,24 @@ try:
             except:
                 pass
 
+    # Fetch orderbook depth for top coins (prevents slippage on low-liquidity pairs)
+    _sys.stderr.write("  Binance: fetching depth for top coins (rate-limited)...\n")
+    depth_data = {}
+    top_by_rate = sorted(coins, key=lambda c: abs(c.funding_rate), reverse=True)[:30]
+    _depth_sem = _threading.Semaphore(3)
+    def _rate_limited_depth(symbol):
+        with _depth_sem:
+            time.sleep(0.05)
+            return fetch_orderbook_depth(symbol)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {executor.submit(_rate_limited_depth, c.symbol): c.symbol for c in top_by_rate}
+        for future in as_completed(futures):
+            try:
+                sym = futures[future]
+                depth_data[sym] = future.result()
+            except:
+                pass
+
     # Calculate scores and metrics using shared scoring module
     from scoring import calculate_score, get_oi_deltas
 
@@ -98,6 +116,8 @@ try:
             oi_delta=oi_delta,
             oi_zscore=oi_z,
             lsr_deviation=lsr_dev,
+            depth_bid=depth_data.get(c.symbol, {}).get("bid_depth_0_5pct", 0),
+            depth_ask=depth_data.get(c.symbol, {}).get("ask_depth_0_5pct", 0),
         )
 
         result.append({
