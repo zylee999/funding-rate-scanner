@@ -31,28 +31,16 @@ try:
     coins = build_coin_data(symbols, premium, tickers, mc, src)
     enrich_open_interest(coins)
 
-    # Fetch Long/Short ratios for top coins only (rate-limited to avoid 403)
+    # Fetch Long/Short ratios for top 30 (by |funding_rate|), 60s deadline
     import sys as _sys
-    import threading as _threading
-    _sys.stderr.write("  Binance: fetching long/short ratios (top 100, rate-limited)...\n")
+    _sys.stderr.write("  Binance: fetching long/short ratios (top 30, 60s deadline)...\n")
     symbol_to_coin = {c.symbol: c for c in coins}
     ls_results = {}
-    top_ls_symbols = sorted(coins, key=lambda c: abs(c.funding_rate), reverse=True)[:100]
-    _ls_lock = _threading.Lock()
-    _ls_rate = _threading.Semaphore(5)
-
-    def _rate_limited_ls(symbol):
-        with _ls_lock:
-            time.sleep(0.05)
-        with _ls_rate:
-            return fetch_binance_long_short_ratio(symbol, "5m")
-
+    ls_symbols = sorted(coins, key=lambda c: abs(c.funding_rate), reverse=True)[:30]
     from concurrent.futures import wait as _cf_wait
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {executor.submit(_rate_limited_ls, c.symbol): c.symbol for c in top_ls_symbols}
-        done, _ = _cf_wait(futures, timeout=30)
-        if len(done) < len(futures):
-            _sys.stderr.write(f"  L/S timeout: collected {len(done)}/{len(futures)}, rest skipped\n")
+    with ThreadPoolExecutor(max_workers=15) as executor:
+        futures = {executor.submit(fetch_binance_long_short_ratio, c.symbol, "5m"): c.symbol for c in ls_symbols}
+        done, _ = _cf_wait(futures, timeout=60)
         for future in done:
             try:
                 sym, ratio = future.result()

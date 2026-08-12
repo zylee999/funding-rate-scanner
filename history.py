@@ -162,23 +162,42 @@ def cleanup_old_data(days: int = 30):
     conn.close()
 
 
-def get_oi_changes(symbols: list[str] = None) -> dict[str, float]:
-    """Get OI change between the last two scans for each symbol.
+def get_oi_changes(symbols: list[str] = None, lookback_minutes: int = 60) -> dict[str, float]:
+    """Get OI change over a longer lookback window (default 1 hour).
     Returns {symbol: oi_change_pct} where positive = OI increasing.
     """
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
 
-    # Get latest two scan IDs
-    scans = conn.execute(
-        "SELECT id FROM scans ORDER BY scanned_at DESC LIMIT 2"
-    ).fetchall()
+    # Get latest scan
+    latest = conn.execute(
+        "SELECT id, scanned_at FROM scans ORDER BY scanned_at DESC LIMIT 1"
+    ).fetchone()
 
-    if len(scans) < 2:
+    if latest is None:
         conn.close()
         return {}
 
-    scan_new, scan_old = scans[0]["id"], scans[1]["id"]
+    scan_new = latest["id"]
+    # Find a scan at least lookback_minutes before the latest scan
+    # Use julianday for correct timestamp comparison (avoids 'T' vs ' ' lexicographic bug)
+    older = conn.execute(
+        "SELECT id FROM scans WHERE julianday(scanned_at) <= julianday(?, ?) ORDER BY julianday(scanned_at) DESC LIMIT 1",
+        (latest["scanned_at"], f"-{lookback_minutes} minutes")
+    ).fetchone()
+
+    if older is None:
+        # Fallback: use the immediately previous scan
+        older = conn.execute(
+            "SELECT id FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
+            (scan_new,)
+        ).fetchone()
+
+    if older is None:
+        conn.close()
+        return {}
+
+    scan_old = older["id"]
 
     query = """
         SELECT s1.symbol, s1.open_interest_usd AS oi_new, s2.open_interest_usd AS oi_old

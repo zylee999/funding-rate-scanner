@@ -76,6 +76,17 @@ market_state = MarketState()
 # ── Scoring pipeline (runs every 2s) ─────────────────────────
 
 
+@app.get("/")
+async def index():
+    """Serve dashboard HTML."""
+    html_path = TEMPLATE_DIR / "dashboard.html"
+    if html_path.exists():
+        return HTMLResponse(
+            html_path.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        )
+    return HTMLResponse("<h1>dashboard.html not found</h1>", status_code=404)
+
 @app.get("/api/latest")
 async def api_latest():
     """REST fallback: return latest cached scan."""
@@ -128,6 +139,56 @@ async def startup():
     _scan_cache: list[dict] = []
     _cache_lock = asyncio.Lock()
 
+    # Preload cached data from disk so dashboard doesn't start blank
+    try:
+        cache_file = WORKDIR / "scan_result.json"
+        if cache_file.exists():
+            _scan_cache = json.loads(cache_file.read_text())
+            logger.info(f"Preloaded {len(_scan_cache)} cached records from scan_result.json")
+    except Exception as e:
+        logger.warning(f"Failed to preload cache: {e}")
+
+    # Compute OI deltas from history DB (fills the OIΔ column)
+    try:
+        from scoring import get_oi_deltas
+        symbols = [row.get("symbol") for row in _scan_cache if row.get("symbol")]
+        deltas = get_oi_deltas(symbols)
+        applied = 0
+        for row in _scan_cache:
+            d = deltas.get(row.get("symbol"))
+            row["oi_delta"] = round(d, 6) if d is not None else None
+            if d is not None:
+                applied += 1
+        logger.info(f"OI delta computed for {applied}/{len(_scan_cache)} records")
+    except Exception as e:
+        logger.warning(f"OI delta computation failed: {e}")
+
+    # Fill missing LS ratio from history DB on startup
+    try:
+        import sqlite3 as _sq
+        _db_path = WORKDIR / "funding_history.db"
+        _conn = _sq.connect(str(_db_path))
+        _conn.row_factory = _sq.Row
+        _ls_filled = 0
+        for _row in _scan_cache:
+            if _row.get("ls_ratio"):
+                continue
+            _sym = _row.get("symbol")
+            if not _sym:
+                continue
+            _r = _conn.execute(
+                "SELECT ls_ratio FROM snapshots WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 ORDER BY scan_id DESC LIMIT 1",
+                (_sym,)
+            ).fetchone()
+            if _r and _r["ls_ratio"]:
+                _row["ls_ratio"] = round(float(_r["ls_ratio"]), 2)
+                _ls_filled += 1
+        _conn.close()
+        logger.info(f"LS ratio filled from history on startup: {_ls_filled}")
+    except Exception as e:
+        logger.warning(f"LS ratio history fill failed: {e}")
+
+
     # 1. Full scan every 30 min
     async def scan_loop():
         nonlocal _scan_cache
@@ -148,6 +209,44 @@ async def startup():
                 if proc.returncode == 0 and stdout.strip():
                     data = json.loads(stdout)
                     if isinstance(data, list) and len(data) > 0:
+                        # Compute OI delta from history (fills OIΔ column)
+                        try:
+                            from scoring import get_oi_deltas
+                            _syms = [row.get("symbol") for row in data if row.get("symbol")]
+                            _deltas = get_oi_deltas(_syms)
+                            _applied = 0
+                            for _row in data:
+                                _d = _deltas.get(_row.get("symbol"))
+                                _row["oi_delta"] = round(_d, 6) if _d is not None else None
+                                if _d is not None:
+                                    _applied += 1
+                            logger.info(f"OI delta applied: {_applied}/{len(data)}")
+                        except Exception as _e:
+                            logger.warning(f"OI delta failed in scan loop: {_e}")
+                        # Fill missing LS ratio from history DB
+                        try:
+                            import sqlite3 as _sq
+                            _db_path = WORKDIR / "funding_history.db"
+                            _conn = _sq.connect(str(_db_path))
+                            _conn.row_factory = _sq.Row
+                            _ls_filled = 0
+                            for _row in data:
+                                if _row.get("ls_ratio"):
+                                    continue
+                                _sym = _row.get("symbol")
+                                if not _sym:
+                                    continue
+                                _r = _conn.execute(
+                                    "SELECT ls_ratio FROM snapshots WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 ORDER BY scan_id DESC LIMIT 1",
+                                    (_sym,)
+                                ).fetchone()
+                                if _r and _r["ls_ratio"]:
+                                    _row["ls_ratio"] = round(float(_r["ls_ratio"]), 2)
+                                    _ls_filled += 1
+                            _conn.close()
+                            logger.info(f"LS ratio filled from history: {_ls_filled}")
+                        except Exception as _e:
+                            logger.warning(f"LS ratio fill failed: {_e}")
                         async with _cache_lock:
                             _scan_cache = data
                         logger.info(f"Scan complete: {len(data)} pairs")
@@ -159,7 +258,7 @@ async def startup():
                 logger.error("scan_worker timed out")
             except Exception as e:
                 logger.error(f"Scan loop error: {e}")
-            await asyncio.sleep(1800)
+            await asyncio.sleep(900)
 
     asyncio.create_task(scan_loop())
 
