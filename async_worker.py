@@ -24,7 +24,7 @@ COINGECKO_API = "https://api.coingecko.com/api/v3"
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) FundingScanner/2.0"
 TIMEOUT = aiohttp.ClientTimeout(total=20)
-CONCURRENCY = 50
+CONCURRENCY = 15
 
 # ── Async fetchers ─────────────────────────────────────────
 async def _retry(session, url, params=None, max_retries=3):
@@ -67,6 +67,7 @@ async def fetch_tickers(session):
 
 async def fetch_oi(session, symbol, sem):
     async with sem:
+        await asyncio.sleep(0.02)  # rate limit: ~50 req/s with 15 concurrency
         try:
             data = await _retry(session, BINANCE_OPEN_INTEREST, params={"symbol": symbol})
             return symbol, float(data["openInterest"])
@@ -76,6 +77,7 @@ async def fetch_oi(session, symbol, sem):
 
 async def fetch_ls(session, symbol, sem):
     async with sem:
+        await asyncio.sleep(0.08)  # rate limit: avoid L/S 403
         try:
             data = await _retry(session, BINANCE_LONG_SHORT, params={"symbol": symbol, "period": "5m", "limit": 1})
             return symbol, float(data[0].get("longShortRatio", 0)) if data else 0.0

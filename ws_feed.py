@@ -74,6 +74,62 @@ class MarketState:
         async with self._lock:
             return list(self.data.values())
 
+
+    async def update_premium(self, rows: list[dict]):
+        """Update real-time funding/price from premiumIndex REST (one call, all symbols)."""
+        async with self._lock:
+            for item in rows:
+                sym = item.get("symbol", "")
+                if not sym or not sym.endswith("USDT"):
+                    continue  # only USDT perps (exclude COIN-M)
+                entry = self.data.get(sym)
+                if entry is None:
+                    entry = {"symbol": sym}
+                    self.data[sym] = entry
+                entry["mark_price"] = float(item.get("markPrice", 0) or 0)
+                entry["funding_rate"] = float(item.get("lastFundingRate", 0) or 0)
+                entry["funding_rate_pct"] = round(float(item.get("lastFundingRate", 0) or 0) * 100, 4)
+                entry["next_funding_time"] = int(item.get("nextFundingTime", 0) or 0)
+                entry["index_price"] = float(item.get("indexPrice", 0) or 0)
+                entry["updated_at"] = time.time()
+            self.last_update = time.time()
+            self.pair_count = len(self.data)
+
+    async def merge_scan_data(self, rows: list[dict]):
+        """Merge REST scan data into real-time WS state.
+
+        Enriched fields (OI, L/S, MC, volume, depth...) are filled in;
+        real-time funding/price from WS are kept as-is (fresher).
+        """
+        async with self._lock:
+            for row in rows:
+                sym = row.get("symbol", "")
+                if not sym:
+                    continue
+                entry = self.data.get(sym)
+                if entry is None:
+                    entry = {"symbol": sym}
+                    self.data[sym] = entry
+                for k, v in row.items():
+                    if k in ("symbol", "mark_price", "funding_rate", "funding_rate_pct", "next_funding_time", "index_price"):
+                        continue  # keep WS real-time values
+                    entry[k] = v
+            self.last_update = time.time()
+            self.pair_count = len(self.data)
+
+    async def compute_derived(self):
+        """Refresh countdown/APR from real-time next_funding_time."""
+        now_ms = int(time.time() * 1000)
+        async with self._lock:
+            for sym, item in self.data.items():
+                ft = int(item.get("next_funding_time", 0) or 0)
+                cd = max(0, (ft - now_ms) // 1000) if ft > 0 else 0
+                h, m = cd // 3600, (cd % 3600) // 60
+                item["countdown_sec"] = cd
+                item["countdown"] = f"{h}h{m:02d}m" if cd > 0 else "--"
+                item["apr"] = round((item.get("funding_rate") or 0) * 3 * 365 * 100, 1)
+
+
     def mark_connected(self):
         self.is_connected = True
         self._start_time = time.time()

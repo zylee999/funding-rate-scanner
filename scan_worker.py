@@ -31,15 +31,29 @@ try:
     coins = build_coin_data(symbols, premium, tickers, mc, src)
     enrich_open_interest(coins)
 
-    # Fetch Long/Short ratios concurrently
+    # Fetch Long/Short ratios for top coins only (rate-limited to avoid 403)
     import sys as _sys
-    _sys.stderr.write("  Binance: fetching long/short ratios (parallel)...\n")
+    import threading as _threading
+    _sys.stderr.write("  Binance: fetching long/short ratios (top 100, rate-limited)...\n")
     symbol_to_coin = {c.symbol: c for c in coins}
     ls_results = {}
-    # Rate-limited: max 3 concurrent L/S requests to avoid 403 IP ban
-    with ThreadPoolExecutor(max_workers=15) as executor:
-        futures = {executor.submit(fetch_binance_long_short_ratio, c.symbol, "5m"): c.symbol for c in coins}
-        for future in as_completed(futures):
+    top_ls_symbols = sorted(coins, key=lambda c: abs(c.funding_rate), reverse=True)[:100]
+    _ls_lock = _threading.Lock()
+    _ls_rate = _threading.Semaphore(5)
+
+    def _rate_limited_ls(symbol):
+        with _ls_lock:
+            time.sleep(0.05)
+        with _ls_rate:
+            return fetch_binance_long_short_ratio(symbol, "5m")
+
+    from concurrent.futures import wait as _cf_wait
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(_rate_limited_ls, c.symbol): c.symbol for c in top_ls_symbols}
+        done, _ = _cf_wait(futures, timeout=30)
+        if len(done) < len(futures):
+            _sys.stderr.write(f"  L/S timeout: collected {len(done)}/{len(futures)}, rest skipped\n")
+        for future in done:
             try:
                 sym, ratio = future.result()
                 if ratio > 0:
@@ -162,12 +176,39 @@ try:
         _sys.stderr.write(f"  alerts failed (non-fatal): {e}\n")
 except Exception as e:
     _sys.stderr.write(f"scan_worker error: {e}\n")
-    # Try to save last known good data from history as fallback
+    # Fallback: convert history rows to full worker format (incl. DBS fields)
     try:
         import history
         data = history.get_latest_snapshot()
         if data:
-            print(json.dumps(data))
+            rows = []
+            now_ms = int(time.time() * 1000)
+            for r in data:
+                ft = int(r.get("next_funding_time", 0) or 0)
+                cd = max(0, (ft - now_ms) // 1000) if ft > 0 else int(r.get("countdown_sec", 0) or 0)
+                h, m = cd // 3600, (cd % 3600) // 60
+                rows.append({
+                    "symbol": r.get("symbol", ""),
+                    "mark_price": r.get("mark_price", 0),
+                    "funding_rate": r.get("funding_rate", 0),
+                    "funding_rate_pct": r.get("funding_rate_pct", round((r.get("funding_rate") or 0) * 100, 4)),
+                    "market_cap": r.get("market_cap", 0),
+                    "mc_source": r.get("mc_source", ""),
+                    "open_interest_usd": r.get("open_interest_usd", 0),
+                    "oi_mc_ratio": r.get("oi_mc_ratio", 0),
+                    "oi_mc_pct": round((r.get("oi_mc_ratio") or 0) * 100, 1),
+                    "volume_24h": r.get("volume_24h", 0),
+                    "price_change_pct": r.get("price_change_pct", 0),
+                    "countdown": f"{h}h{m:02d}m" if cd > 0 else "--",
+                    "countdown_sec": cd,
+                    "apr": r.get("apr", 0),
+                    "ls_ratio": r.get("ls_ratio"),
+                    "score": r.get("score", 0),
+                    "market_state": r.get("market_state", "N"),
+                    "dbs": r.get("dbs", 0.0),
+                    "oi_delta": None,
+                })
+            print(json.dumps(rows))
         else:
             print(json.dumps({"error": str(e)}))
     except:

@@ -158,7 +158,7 @@ def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str
         time.sleep(0.02)
         resp = _get_session().get(
             BINANCE_LONG_SHORT, params={"symbol": symbol, "period": period, "limit": 1},
-            timeout=REQUEST_TIMEOUT, headers=headers
+            timeout=5, headers=headers  # short timeout: don't hang the scan on blocked endpoint
         )
         resp.raise_for_status()
         data = resp.json()

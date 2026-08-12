@@ -74,91 +74,6 @@ market_state = MarketState()
 
 
 # ── Scoring pipeline (runs every 2s) ─────────────────────────
-async def scoring_pipeline():
-    """Periodically compute scores from market state and broadcast to clients."""
-    await asyncio.sleep(3)  # Let WS feed + enrichment populate data
-
-    while True:
-        try:
-            snapshot = await market_state.get_snapshot()
-            if not snapshot:
-                # No in-memory data yet — broadcast last cached scan so dashboard isn't blank
-                try:
-                    cache_file = WORKDIR / "scan_result.json"
-                    if cache_file.exists():
-                        cached = json.loads(cache_file.read_text())
-                        if isinstance(cached, list) and len(cached) > 0:
-                            payload = {
-                                "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                                "count": len(cached),
-                                "data": cached,
-                                "cached": True,
-                            }
-                            await manager.broadcast(json.dumps(payload, default=str))
-                except Exception as e:
-                    logger.error(f"Cached broadcast error: {e}")
-                await asyncio.sleep(2)
-                continue
-
-            # Compute scores
-            max_vol = max(
-                (s.get("volume_24h", 0) or 0 for s in snapshot if s.get("volume_24h")),
-                default=1,
-            )
-            symbols_list = [s["symbol"] for s in snapshot]
-            oi_deltas = get_oi_deltas(symbols_list)
-
-            results = []
-            for item in snapshot:
-                score = calculate_score(
-                    funding_rate=item.get("funding_rate", 0),
-                    oi_mc_ratio=item.get("oi_mc_ratio", 0) if item.get("market_cap") else 0,
-                    ls_ratio=item.get("ls_ratio") or 0,
-                    countdown_sec=item.get("countdown_sec", 0),
-                    volume_24h=item.get("volume_24h", 0) or 0,
-                    max_volume=max_vol,
-                    oi_delta=oi_deltas.get(item["symbol"], 0.0),
-                )
-                results.append({**item, "score": score})
-
-            results.sort(key=lambda x: x.get("score", 0), reverse=True)
-
-            # Build payload
-            payload = {
-                "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                "count": len(results),
-                "ws_connected": market_state.is_connected,
-                "data": results,
-            }
-
-            # Broadcast to all WebSocket clients
-            await manager.broadcast(json.dumps(payload, default=str))
-
-            # Also cache to file for REST API fallback
-            cache_file = WORKDIR / "scan_result.json"
-            cache_file.write_text(json.dumps(results, default=str))
-
-        except Exception as e:
-            logger.error(f"Scoring pipeline error: {e}")
-
-        await asyncio.sleep(2)
-
-
-# ── Routes ───────────────────────────────────────────────────
-@app.get("/")
-async def index():
-    """Serve dashboard HTML."""
-    html_path = TEMPLATE_DIR / "dashboard.html"
-    if html_path.exists():
-        return HTMLResponse(
-            html_path.read_text(encoding="utf-8"),
-            headers={
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                "Pragma": "no-cache",
-                "Expires": "0",
-            }
-        )
-    return HTMLResponse("<h1>dashboard.html not found</h1>", status_code=404)
 
 
 @app.get("/api/latest")
@@ -204,70 +119,130 @@ async def ws_live(websocket: WebSocket):
 # ── Startup / Shutdown ───────────────────────────────────────
 @app.on_event("startup")
 async def startup():
-    """Start data pipeline using scan_worker.py (requests-based, reliable)."""
+    """Clean pipeline: scan_worker for full data, premiumIndex for real-time refresh."""
     import subprocess as sp
 
-    logger.info("Starting v3 server...")
-    app.state.rest_only = True
+    logger.info("Starting v4 server...")
 
+    # In-memory cache of latest scan
+    _scan_cache: list[dict] = []
+    _cache_lock = asyncio.Lock()
+
+    # 1. Full scan every 30 min
     async def scan_loop():
-        """Periodically run scan_worker.py and broadcast results."""
+        nonlocal _scan_cache
         worker_path = os.path.join(WORKDIR, "scan_worker.py")
-        await asyncio.sleep(2)  # Brief startup delay
+        await asyncio.sleep(2)
 
         while True:
             try:
-                logger.info("Running scan_worker.py...")
+                logger.info("Running full scan...")
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable, worker_path,
                     stdout=sp.PIPE, stderr=sp.PIPE,
                     cwd=str(WORKDIR)
                 )
                 stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=120
+                    proc.communicate(), timeout=150
                 )
-
                 if proc.returncode == 0 and stdout.strip():
                     data = json.loads(stdout)
                     if isinstance(data, list) and len(data) > 0:
+                        async with _cache_lock:
+                            _scan_cache = data
                         logger.info(f"Scan complete: {len(data)} pairs")
-
-                        # Cache to file (for REST API fallback)
-                        cache_file = WORKDIR / "scan_result.json"
-                        cache_file.write_text(json.dumps(data, default=str))
-
-                        # Broadcast via WebSocket
-                        payload = {
-                            "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                            "count": len(data),
-                            "data": data,
-                        }
-                        await manager.broadcast(json.dumps(payload, default=str))
-                        market_state.pair_count = len(data)
-                        market_state.last_update = time.time()
                     else:
-                        logger.warning(f"Empty scan result")
+                        logger.warning("Empty scan result")
                 else:
-                    err_msg = stderr.decode()[:200] if stderr else "unknown error"
-                    logger.error(f"scan_worker failed: {err_msg}")
-
+                    logger.error(f"scan_worker failed: {stderr.decode()[:200] if stderr else '?'}")
             except asyncio.TimeoutError:
                 logger.error("scan_worker timed out")
             except Exception as e:
                 logger.error(f"Scan loop error: {e}")
-
-            await asyncio.sleep(3600)  # Scan every hour (avoid Binance L/S rate limit)
+            await asyncio.sleep(1800)
 
     asyncio.create_task(scan_loop())
-    logger.info("Server ready — http://localhost:8080 (REST-based scanning)")
+
+    # 2. Refresh funding/price/countdown every 10s from premiumIndex
+    async def premium_refresh():
+        nonlocal _scan_cache
+        import aiohttp as _aiohttp
+        url = "https://fapi.binance.com/fapi/v1/premiumIndex"
+        await asyncio.sleep(5)
+
+        while True:
+            try:
+                timeout = _aiohttp.ClientTimeout(total=10)
+                async with _aiohttp.ClientSession(
+                    connector=_aiohttp.TCPConnector(ssl=False), timeout=timeout
+                ) as session:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            raise Exception(f"premiumIndex returned {resp.status}")
+                        premium = {x["symbol"]: x for x in await resp.json()}
+
+                async with _cache_lock:
+                    if not _scan_cache:
+                        await asyncio.sleep(10)
+                        continue
+                    now_ms = int(time.time() * 1000)
+                    for row in _scan_cache:
+                        sym = row["symbol"]
+                        p = premium.get(sym)
+                        if not p:
+                            continue
+                        row["mark_price"] = float(p.get("markPrice", 0) or 0)
+                        row["funding_rate"] = float(p.get("lastFundingRate", 0) or 0)
+                        row["funding_rate_pct"] = round(row["funding_rate"] * 100, 4)
+                        ft = int(p.get("nextFundingTime", 0) or 0)
+                        cd = max(0, (ft - now_ms) // 1000) if ft > 0 else 0
+                        h, m = cd // 3600, (cd % 3600) // 60
+                        row["countdown_sec"] = cd
+                        row["countdown"] = f"{h}h{m:02d}m" if cd > 0 else "--"
+                        row["apr"] = round(row["funding_rate"] * 3 * 365 * 100, 1)
+                logger.debug(f"Premium refreshed for {len(_scan_cache)} pairs")
+            except Exception as e:
+                logger.error(f"premium refresh error: {e}")
+            await asyncio.sleep(10)
+
+    asyncio.create_task(premium_refresh())
+
+    # 3. Broadcast + cache every 2s
+    async def broadcaster():
+        nonlocal _scan_cache
+        await asyncio.sleep(5)
+        while True:
+            try:
+                payload = None
+                async with _cache_lock:
+                    if _scan_cache:
+                        payload = {
+                            "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                            "count": len(_scan_cache),
+                            "data": _scan_cache,
+                        }
+                if payload:
+                    await manager.broadcast(json.dumps(payload, default=str))
+                    (WORKDIR / "scan_result.json").write_text(
+                        json.dumps(payload["data"], default=str)
+                    )
+            except Exception as e:
+                logger.error(f"broadcast error: {e}")
+            await asyncio.sleep(2)
+
+    asyncio.create_task(broadcaster())
+    logger.info("Server ready — v4 (http://localhost:8080)")
 
 
 @app.on_event("shutdown")
 async def shutdown():
     """Graceful shutdown."""
     logger.info("Shutting down...")
-    if hasattr(app.state, "ws_client"):
-        await app.state.ws_client.stop()
+    if hasattr(app.state, "ws_client") and app.state.ws_client is not None:
+        try:
+            await app.state.ws_client.stop()
+        except Exception:
+            pass
 
 
 # ── CLI ────────────────────────────────────────────────────
