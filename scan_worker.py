@@ -9,7 +9,7 @@ if _os.path.exists(_env_file):
             _os.environ.setdefault(_k.strip(), _v.strip())
 
 """Standalone scanner — outputs only JSON to stdout (Rich console goes to stderr)."""
-import json, os, sys, time
+import json, os, sys, threading as _threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,6 +28,22 @@ try:
     if not mc:
         try: mc = fetch_market_caps_coingecko(symbols); src = "CG"
         except: pass
+    # Local market-cap cache as a third fallback so OI/MC does not vanish
+    # when both third-party APIs are down.
+    try:
+        mc_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mc_cache.json")
+        if os.path.exists(mc_cache_file):
+            with open(mc_cache_file) as _f:
+                _cache = json.load(_f)
+            for _sym in symbols:
+                if _sym not in mc and _cache.get(_sym):
+                    mc[_sym] = _cache[_sym]
+                    src = "CACHE"
+        if mc:
+            with open(mc_cache_file, "w") as _f:
+                json.dump(mc, _f)
+    except Exception:
+        pass
     coins = build_coin_data(symbols, premium, tickers, mc, src)
     enrich_open_interest(coins)
 
@@ -48,6 +64,24 @@ try:
                     ls_results[sym] = ratio
             except:
                 pass
+
+    # Backfill missing L/S from the last snapshot so missing live data does not
+    # silently zero out a 20% scoring component for most symbols.
+    try:
+        import history
+        _last = history.get_latest_snapshot()
+        _ls_fallback = {
+            r.get("symbol"): r.get("ls_ratio")
+            for r in _last
+            if r.get("ls_ratio")
+        }
+        for _c in coins:
+            if _c.symbol not in ls_results or ls_results.get(_c.symbol, 0) <= 0:
+                _v = _ls_fallback.get(_c.symbol)
+                if _v:
+                    ls_results[_c.symbol] = float(_v)
+    except Exception as _e:
+        _sys.stderr.write(f"  L/S history backfill failed (non-fatal): {_e}\n")
 
     # Fetch orderbook depth for top coins (prevents slippage on low-liquidity pairs)
     _sys.stderr.write("  Binance: fetching depth for top coins (rate-limited)...\n")
@@ -108,6 +142,7 @@ try:
             pass
 
         # Composite score using shared module (v4: returns score, state, dbs)
+        volatility_1h = abs(c.price_change_pct) / 24 / 100
         score, market_state, dbs = calculate_score(
             funding_rate=c.funding_rate,
             oi_mc_ratio=c.oi_mc_ratio,
@@ -120,6 +155,7 @@ try:
             lsr_deviation=lsr_dev,
             depth_bid=depth_data.get(c.symbol, {}).get("bid_depth_0_5pct", 0),
             depth_ask=depth_data.get(c.symbol, {}).get("ask_depth_0_5pct", 0),
+            volatility_1h=volatility_1h,
         )
 
         result.append({

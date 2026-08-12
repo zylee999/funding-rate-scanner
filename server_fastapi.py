@@ -4,7 +4,10 @@ FastAPI server with WebSocket real-time push.
 Replaces the static HTTP server with low-latency bidirectional communication.
 
 Architecture:
-  ws_feed.py → MarketState (shared memory) → server_fastapi.py → WebSocket → dashboard
+  ws_feed.py (BinanceMarketWS) → market_state → merged into _scan_cache
+  scan_worker.py (30min)       → _scan_cache (full enriched data)
+  premium_refresh (fallback)   → _scan_cache (when WS disconnected)
+  broadcaster (2s)             → /ws/live → dashboard
 """
 import asyncio
 import json
@@ -23,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 # Local modules
-from ws_feed import MarketState, BinanceMarketWS, enrich_periodically
+from ws_feed import MarketState, BinanceMarketWS, _ssl_context
 from rate_limiter import get_limiter
 from scoring import calculate_score, get_oi_deltas
 
@@ -38,7 +41,7 @@ WORKDIR = Path(__file__).parent
 TEMPLATE_DIR = WORKDIR / "templates"
 
 # ── App ──────────────────────────────────────────────────────
-app = FastAPI(title="Funding Rate Scanner v3", docs_url=None, redoc_url=None)
+app = FastAPI(title="Funding Rate Scanner v4", docs_url=None, redoc_url=None)
 
 
 # ── WebSocket connection manager ─────────────────────────────
@@ -69,12 +72,11 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
-# ── Shared market state ──────────────────────────────────────
+# ── Shared market state (owned by BinanceMarketWS) ───────────
 market_state = MarketState()
 
 
-# ── Scoring pipeline (runs every 2s) ─────────────────────────
-
+# ── Routes ───────────────────────────────────────────────────
 
 @app.get("/")
 async def index():
@@ -83,9 +85,10 @@ async def index():
     if html_path.exists():
         return HTMLResponse(
             html_path.read_text(encoding="utf-8"),
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )
     return HTMLResponse("<h1>dashboard.html not found</h1>", status_code=404)
+
 
 @app.get("/api/latest")
 async def api_latest():
@@ -114,13 +117,10 @@ async def ws_live(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            # Keep connection alive, receive client pings
             data = await websocket.receive_text()
             if data == "ping":
                 await websocket.send_text("pong")
-            elif data == "trigger_enrich":
-                # Client can request immediate enrichment
-                await enrich_periodically.__wrapped__(market_state) if False else None
+            # No dead `if False` block — removed.
     except WebSocketDisconnect:
         manager.disconnect(websocket)
     except Exception:
@@ -130,16 +130,21 @@ async def ws_live(websocket: WebSocket):
 # ── Startup / Shutdown ───────────────────────────────────────
 @app.on_event("startup")
 async def startup():
-    """Clean pipeline: scan_worker for full data, premiumIndex for real-time refresh."""
+    """
+    Pipeline:
+      1. scan_loop (30min)         — full enriched data → _scan_cache
+      2. ws_merge_loop (2s)        — copy WS real-time fields into _scan_cache
+      3. premium_refresh (10s)     — REST fallback when WS is disconnected
+      4. broadcaster (2s)          — push _scan_cache → /ws/live + scan_result.json
+    """
     import subprocess as sp
 
     logger.info("Starting v4 server...")
 
-    # In-memory cache of latest scan
     _scan_cache: list[dict] = []
     _cache_lock = asyncio.Lock()
 
-    # Preload cached data from disk so dashboard doesn't start blank
+    # ── Preload from disk ─────────────────────────────────────
     try:
         cache_file = WORKDIR / "scan_result.json"
         if cache_file.exists():
@@ -148,9 +153,8 @@ async def startup():
     except Exception as e:
         logger.warning(f"Failed to preload cache: {e}")
 
-    # Compute OI deltas from history DB (fills the OIΔ column)
+    # OI deltas on startup
     try:
-        from scoring import get_oi_deltas
         symbols = [row.get("symbol") for row in _scan_cache if row.get("symbol")]
         deltas = get_oi_deltas(symbols)
         applied = 0
@@ -159,9 +163,9 @@ async def startup():
             row["oi_delta"] = round(d, 6) if d is not None else None
             if d is not None:
                 applied += 1
-        logger.info(f"OI delta computed for {applied}/{len(_scan_cache)} records")
+        logger.info(f"OI delta computed for {applied}/{len(_scan_cache)} records on startup")
     except Exception as e:
-        logger.warning(f"OI delta computation failed: {e}")
+        logger.warning(f"OI delta computation failed on startup: {e}")
 
     # Fill missing LS ratio from history DB on startup
     try:
@@ -177,8 +181,10 @@ async def startup():
             if not _sym:
                 continue
             _r = _conn.execute(
-                "SELECT ls_ratio FROM snapshots WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 ORDER BY scan_id DESC LIMIT 1",
-                (_sym,)
+                "SELECT ls_ratio FROM snapshots "
+                "WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 "
+                "ORDER BY scan_id DESC LIMIT 1",
+                (_sym,),
             ).fetchone()
             if _r and _r["ls_ratio"]:
                 _row["ls_ratio"] = round(float(_r["ls_ratio"]), 2)
@@ -186,14 +192,53 @@ async def startup():
         _conn.close()
         logger.info(f"LS ratio filled from history on startup: {_ls_filled}")
     except Exception as e:
-        logger.warning(f"LS ratio history fill failed: {e}")
+        logger.warning(f"LS ratio history fill on startup failed: {e}")
 
+    # ── Task 1: BinanceMarketWS real-time feed ────────────────
+    ws_client = BinanceMarketWS(market_state)
+    asyncio.create_task(ws_client.start())
+    logger.info("BinanceMarketWS background task started")
+    # Store reference for graceful shutdown
+    app.state.ws_client = ws_client
 
-    # 1. Full scan every 30 min
+    # ── Task 2: Merge WS real-time fields into _scan_cache ────
+    # WS owns: mark_price, funding_rate, funding_rate_pct,
+    #           next_funding_time, countdown_sec, countdown, apr
+    # scan_worker owns: OI, volume, MC, depth, L/S, score, DBS, etc.
+    _WS_FIELDS = frozenset({
+        "mark_price", "funding_rate", "funding_rate_pct",
+        "next_funding_time", "countdown_sec", "countdown", "apr",
+    })
+
+    async def ws_merge_loop():
+        nonlocal _scan_cache
+        await asyncio.sleep(3)
+        while True:
+            try:
+                if market_state.is_connected and market_state.pair_count > 0:
+                    ws_snapshot = await market_state.get_snapshot()
+                    ws_by_sym = {row["symbol"]: row for row in ws_snapshot}
+                    async with _cache_lock:
+                        for row in _scan_cache:
+                            sym = row.get("symbol")
+                            ws_row = ws_by_sym.get(sym)
+                            if not ws_row:
+                                continue
+                            for field in _WS_FIELDS:
+                                if field in ws_row:
+                                    row[field] = ws_row[field]
+            except Exception as e:
+                logger.error(f"ws_merge_loop error: {e}")
+            await asyncio.sleep(2)
+
+    asyncio.create_task(ws_merge_loop())
+
+    # ── Task 3: Full scan every 30 min (15 min if cache cold) ─
     async def scan_loop():
         nonlocal _scan_cache
         worker_path = os.path.join(WORKDIR, "scan_worker.py")
-        await asyncio.sleep(2)
+        # Short initial delay; if cache is empty, run immediately
+        await asyncio.sleep(2 if not _scan_cache else 10)
 
         while True:
             try:
@@ -201,7 +246,7 @@ async def startup():
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable, worker_path,
                     stdout=sp.PIPE, stderr=sp.PIPE,
-                    cwd=str(WORKDIR)
+                    cwd=str(WORKDIR),
                 )
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(), timeout=150
@@ -209,9 +254,8 @@ async def startup():
                 if proc.returncode == 0 and stdout.strip():
                     data = json.loads(stdout)
                     if isinstance(data, list) and len(data) > 0:
-                        # Compute OI delta from history (fills OIΔ column)
+                        # OI delta
                         try:
-                            from scoring import get_oi_deltas
                             _syms = [row.get("symbol") for row in data if row.get("symbol")]
                             _deltas = get_oi_deltas(_syms)
                             _applied = 0
@@ -220,10 +264,11 @@ async def startup():
                                 _row["oi_delta"] = round(_d, 6) if _d is not None else None
                                 if _d is not None:
                                     _applied += 1
-                            logger.info(f"OI delta applied: {_applied}/{len(data)}")
+                            logger.info(f"OI delta applied in scan_loop: {_applied}/{len(data)}")
                         except Exception as _e:
-                            logger.warning(f"OI delta failed in scan loop: {_e}")
-                        # Fill missing LS ratio from history DB
+                            logger.warning(f"OI delta failed in scan_loop: {_e}")
+
+                        # Fill missing LS ratio from history
                         try:
                             import sqlite3 as _sq
                             _db_path = WORKDIR / "funding_history.db"
@@ -237,47 +282,70 @@ async def startup():
                                 if not _sym:
                                     continue
                                 _r = _conn.execute(
-                                    "SELECT ls_ratio FROM snapshots WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 ORDER BY scan_id DESC LIMIT 1",
-                                    (_sym,)
+                                    "SELECT ls_ratio FROM snapshots "
+                                    "WHERE symbol = ? AND ls_ratio IS NOT NULL AND ls_ratio > 0 "
+                                    "ORDER BY scan_id DESC LIMIT 1",
+                                    (_sym,),
                                 ).fetchone()
                                 if _r and _r["ls_ratio"]:
                                     _row["ls_ratio"] = round(float(_r["ls_ratio"]), 2)
                                     _ls_filled += 1
                             _conn.close()
-                            logger.info(f"LS ratio filled from history: {_ls_filled}")
+                            logger.info(f"LS ratio filled in scan_loop: {_ls_filled}")
                         except Exception as _e:
-                            logger.warning(f"LS ratio fill failed: {_e}")
+                            logger.warning(f"LS ratio fill failed in scan_loop: {_e}")
+
                         async with _cache_lock:
                             _scan_cache = data
                         logger.info(f"Scan complete: {len(data)} pairs")
                     else:
-                        logger.warning("Empty scan result")
+                        logger.warning("Empty scan result from worker")
                 else:
-                    logger.error(f"scan_worker failed: {stderr.decode()[:200] if stderr else '?'}")
+                    logger.error(
+                        f"scan_worker failed (rc={proc.returncode}): "
+                        f"{stderr.decode()[:300] if stderr else '?'}"
+                    )
             except asyncio.TimeoutError:
-                logger.error("scan_worker timed out")
+                logger.error("scan_worker timed out after 150s")
             except Exception as e:
-                logger.error(f"Scan loop error: {e}")
+                logger.error(f"scan_loop error: {e}")
             await asyncio.sleep(900)
 
     asyncio.create_task(scan_loop())
 
-    # 2. Refresh funding/price/countdown every 10s from premiumIndex
+    # ── Task 4: premium_refresh — REST fallback (only when WS disconnected) ──
+    # When WS is live, WS merge loop already handles these fields.
+    # premium_refresh kicks in as a safety net and is rate-limited.
     async def premium_refresh():
         nonlocal _scan_cache
-        import aiohttp as _aiohttp
+        limiter = get_limiter()
         url = "https://fapi.binance.com/fapi/v1/premiumIndex"
-        await asyncio.sleep(5)
+        await asyncio.sleep(8)
 
         while True:
+            # Skip if WS is healthy — avoid double-writing the same fields
+            if market_state.is_connected and market_state.pair_count > 0:
+                await asyncio.sleep(10)
+                continue
+
             try:
-                timeout = _aiohttp.ClientTimeout(total=10)
-                async with _aiohttp.ClientSession(
-                    connector=_aiohttp.TCPConnector(ssl=False), timeout=timeout
+                # premiumIndex (all symbols) costs weight=1 on Binance futures
+                await limiter.acquire(weight=1)
+
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(ssl=_ssl_context),
+                    timeout=timeout,
                 ) as session:
                     async with session.get(url) as resp:
                         if resp.status != 200:
-                            raise Exception(f"premiumIndex returned {resp.status}")
+                            logger.warning(f"premiumIndex returned {resp.status}")
+                            await asyncio.sleep(10)
+                            continue
+
+                        # Sync rate-limit counter from server header
+                        await limiter.update_from_header(dict(resp.headers))
+
                         premium = {x["symbol"]: x for x in await resp.json()}
 
                 async with _cache_lock:
@@ -295,18 +363,21 @@ async def startup():
                         row["funding_rate_pct"] = round(row["funding_rate"] * 100, 4)
                         ft = int(p.get("nextFundingTime", 0) or 0)
                         cd = max(0, (ft - now_ms) // 1000) if ft > 0 else 0
-                        h, m = cd // 3600, (cd % 3600) // 60
+                        h, m_s = cd // 3600, (cd % 3600) // 60
                         row["countdown_sec"] = cd
-                        row["countdown"] = f"{h}h{m:02d}m" if cd > 0 else "--"
+                        row["countdown"] = f"{h}h{m_s:02d}m" if cd > 0 else "--"
                         row["apr"] = round(row["funding_rate"] * 3 * 365 * 100, 1)
-                logger.debug(f"Premium refreshed for {len(_scan_cache)} pairs")
+
+                logger.debug(
+                    f"premium_refresh (WS-fallback): updated {len(_scan_cache)} pairs"
+                )
             except Exception as e:
-                logger.error(f"premium refresh error: {e}")
+                logger.error(f"premium_refresh error: {e}")
             await asyncio.sleep(10)
 
     asyncio.create_task(premium_refresh())
 
-    # 3. Broadcast + cache every 2s
+    # ── Task 5: Broadcaster — push cache to /ws/live every 2s ─
     async def broadcaster():
         nonlocal _scan_cache
         await asyncio.sleep(5)
@@ -316,7 +387,9 @@ async def startup():
                 async with _cache_lock:
                     if _scan_cache:
                         payload = {
-                            "scan_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                            "scan_time": datetime.now(timezone.utc).strftime(
+                                "%Y-%m-%d %H:%M:%S UTC"
+                            ),
                             "count": len(_scan_cache),
                             "data": _scan_cache,
                         }
@@ -326,7 +399,7 @@ async def startup():
                         json.dumps(payload["data"], default=str)
                     )
             except Exception as e:
-                logger.error(f"broadcast error: {e}")
+                logger.error(f"broadcaster error: {e}")
             await asyncio.sleep(2)
 
     asyncio.create_task(broadcaster())
@@ -337,9 +410,10 @@ async def startup():
 async def shutdown():
     """Graceful shutdown."""
     logger.info("Shutting down...")
-    if hasattr(app.state, "ws_client") and app.state.ws_client is not None:
+    ws_client: Optional[BinanceMarketWS] = getattr(app.state, "ws_client", None)
+    if ws_client is not None:
         try:
-            await app.state.ws_client.stop()
+            await ws_client.stop()
         except Exception:
             pass
 
@@ -348,13 +422,13 @@ async def shutdown():
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Funding Scanner v3 — FastAPI Server")
+    parser = argparse.ArgumentParser(description="Funding Scanner v4 — FastAPI Server")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host")
     parser.add_argument("--port", type=int, default=8080, help="Bind port")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload (dev)")
     args = parser.parse_args()
 
-    print(f"\n  🚀 Funding Scanner v3 — http://localhost:{args.port}\n")
+    print(f"\n  🚀 Funding Scanner v4 — http://localhost:{args.port}\n")
     uvicorn.run(
         "server_fastapi:app",
         host=args.host,

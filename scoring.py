@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Shared scoring module v4 — DBS directional bias scoring.
+Shared scoring module v5 — DBS directional bias scoring.
 
 Replaces the naive |funding_rate| scoring with a directional bias score
 that distinguishes strong momentum (dangerous to fade) from momentum
@@ -23,19 +23,21 @@ def calculate_dbs(
     """
     Directional Bias Score.
 
-    DBS = 0.5·tanh(F/0.001) + 0.3·sign(F)·sigmoid(ΔOI_norm) - 0.2·tanh(ΔLSR)
+    DBS = 0.5·tanh(F/0.001) + 0.3·sign(F)·(sigmoid(ΔOI)-0.5) - 0.2·tanh(ΔLSR)
 
-    - Funding term: positive funding = bullish pressure
-    - OI term: OI inflow reinforces the prevailing direction
-    - LSR term: crowd positioning deviation (retail long crowding reduces bullish bias)
+    The OI term is centered so dOI == 0 contributes exactly 0 instead of the
+    old ±0.15 cold-start bias.
     """
     F = funding_rate
     dOI = oi_zscore
     dLSR = lsr_deviation
 
     term1 = 0.5 * math.tanh(F / 0.001) if F != 0 else 0.0
-    sigmoid_oi = 1.0 / (1.0 + math.exp(-dOI)) if dOI != 0 else 0.5
-    term2 = 0.3 * (1.0 if F >= 0 else -1.0) * sigmoid_oi
+    if dOI == 0:
+        term2 = 0.0
+    else:
+        sigmoid_oi = 1.0 / (1.0 + math.exp(-dOI))
+        term2 = 0.3 * (1.0 if F >= 0 else -1.0) * (sigmoid_oi - 0.5)
     term3 = -0.2 * math.tanh(dLSR)
 
     dbs = term1 + term2 + term3
@@ -71,14 +73,8 @@ def classify_market_state(
 
 
 def _state_penalty(state: str, funding_rate: float) -> float:
-    """Multiplier on arbitrage score based on market state.
-
-    A/B: dangerous to fade — heavily penalize arbitrage signal.
-    C/D: exhaustion regime — slight boost.
-    N: neutral — no adjustment.
-    """
+    """Multiplier on arbitrage score based on market state."""
     if state == "A":
-        # Long drive: if user would short against it, penalize hard.
         return 0.15 if funding_rate > 0 else 0.7
     if state == "B":
         return 0.15 if funding_rate < 0 else 0.7
@@ -110,18 +106,22 @@ def calculate_score(
     Returns (score, market_state, dbs_value).
     score ∈ [0, 100]; state ∈ {A,B,C,D,N}; dbs ∈ [-1,1].
     """
-    # DBS + market state
     dbs = calculate_dbs(funding_rate, oi_zscore, lsr_deviation)
     state = classify_market_state(funding_rate, oi_zscore, lsr_deviation)
 
-    # ── Sub-scores ──────────────────────────────────────────
+    # ── Sub-scores (each normalized to [0, 1]) ──────────────
     funding_score = min(abs(funding_rate) * 120, 1.0)
     oi_score = min(oi_mc_ratio / 3, 1.0) if oi_mc_ratio > 0 else 0.0
-    vol_score = min(volume_24h / max(max_volume, 1) * 8, 0.5)
+    vol_score = min(volume_24h / max(max_volume, 1) * 8, 1.0)
 
     ls_score = 0.0
-    if ls_ratio > 0:
-        ls_score = min(abs(ls_ratio - 1) * 0.15, 0.3)
+    if ls_ratio and ls_ratio > 0:
+        if funding_rate > 0:
+            # Positive funding + long crowding = fading longs pays well.
+            ls_score = min(max((ls_ratio - 1.0) * 0.5, 0.0), 1.0)
+        elif funding_rate < 0:
+            # Negative funding + short crowding = fading shorts pays well.
+            ls_score = min(max((1.0 - ls_ratio) * 0.5, 0.0), 1.0)
 
     base_score = (
         funding_score * 0.40
@@ -146,21 +146,26 @@ def calculate_score(
     # ── Settlement urgency ──────────────────────────────────
     time_boost = 1.0
     if countdown_sec > 0:
-        proximity = max(0.0, 1.0 - countdown_sec / 28800)
-        time_boost = 1.0 + proximity * 0.30
+        if countdown_sec < 1800:
+            # Last 30 minutes before settlement: squeeze/fade risk is highest.
+            time_boost = 0.6
+        else:
+            proximity = max(0.0, 1.0 - countdown_sec / 28800)
+            time_boost = 1.0 + proximity * 0.30
 
-    # ── OI delta adjustment ─────────────────────────────────
+    # ── OI delta adjustment (exhaustion, not momentum) ──────
     delta_adj = 1.0
     if oi_delta != 0:
-        if funding_rate > 0 and oi_delta > 0:
-            delta_adj = 1.0 + min(abs(oi_delta) * 2, 0.10)
-        elif funding_rate < 0 and oi_delta < 0:
-            delta_adj = 1.0 + min(abs(oi_delta) * 2, 0.10)
+        same_dir = (
+            (funding_rate > 0 and oi_delta > 0)
+            or (funding_rate < 0 and oi_delta < 0)
+        )
+        if same_dir:
+            delta_adj = 1.0 - min(abs(oi_delta) * 2, 0.10)
         else:
-            delta_adj = 1.0 - min(abs(oi_delta), 0.05)
+            delta_adj = 1.0 + min(abs(oi_delta) * 3, 0.15)
 
     # ── DBS regime gate ─────────────────────────────────────
-    # If |DBS| extreme, this is not a clean arbitrage setup.
     dbs_factor = 1.0
     if abs(dbs) > 0.6:
         dbs_factor = 0.25

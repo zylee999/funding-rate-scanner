@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     countdown_sec INTEGER,
     apr REAL,
     mc_source TEXT,
+    market_state TEXT,
+    dbs REAL,
+    oi_delta REAL,
     FOREIGN KEY (scan_id) REFERENCES scans(id),
     UNIQUE(scan_id, symbol)
 );
@@ -50,7 +53,17 @@ CREATE INDEX IF NOT EXISTS idx_scans_at ON scans(scanned_at);
 def init_db():
     """Create tables if they don't exist."""
     conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    migrations = [
+        ("market_state", "ALTER TABLE snapshots ADD COLUMN market_state TEXT"),
+        ("dbs", "ALTER TABLE snapshots ADD COLUMN dbs REAL"),
+        ("oi_delta", "ALTER TABLE snapshots ADD COLUMN oi_delta REAL"),
+    ]
+    for col, ddl in migrations:
+        if col not in cols:
+            conn.execute(ddl)
     conn.commit()
     return conn
 
@@ -81,14 +94,18 @@ def save_scan(data: list[dict]) -> int:
             coin.get("countdown_sec"),
             coin.get("apr"),
             coin.get("mc_source", ""),
+            coin.get("market_state", "N"),
+            coin.get("dbs"),
+            coin.get("oi_delta"),
         ))
 
     conn.executemany("""
         INSERT OR REPLACE INTO snapshots
         (scan_id, symbol, funding_rate, funding_rate_pct, mark_price,
          open_interest_usd, oi_mc_ratio, volume_24h, price_change_pct,
-         ls_ratio, market_cap, score, countdown_sec, apr, mc_source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ls_ratio, market_cap, score, countdown_sec, apr, mc_source,
+         market_state, dbs, oi_delta)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, rows)
     conn.commit()
     conn.close()
@@ -189,7 +206,7 @@ def get_oi_changes(symbols: list[str] = None, lookback_minutes: int = 60) -> dic
     if older is None:
         # Fallback: use the immediately previous scan
         older = conn.execute(
-            "SELECT id FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
+            "SELECT id, scanned_at FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
             (scan_new,)
         ).fetchone()
 
@@ -199,17 +216,31 @@ def get_oi_changes(symbols: list[str] = None, lookback_minutes: int = 60) -> dic
 
     scan_old = older["id"]
 
+    # Ignore noise when the two snapshots are too close together.
+    try:
+        latest_raw = latest["scanned_at"]
+        old_raw = older["scanned_at"]
+        latest_str = latest_raw.replace("Z", "+00:00") if isinstance(latest_raw, str) else str(latest_raw)
+        old_str = old_raw.replace("Z", "+00:00") if isinstance(old_raw, str) else str(old_raw)
+        latest_dt = datetime.fromisoformat(latest_str)
+        old_dt = datetime.fromisoformat(old_str)
+        if (latest_dt - old_dt).total_seconds() < 900:
+            conn.close()
+            return {}
+    except Exception:
+        pass
+
     query = """
-        SELECT s1.symbol, s1.open_interest_usd AS oi_new, s2.open_interest_usd AS oi_old
+        SELECT s1.symbol, s1.open_interest_usd AS oi_old, s2.open_interest_usd AS oi_new
         FROM snapshots s1
         LEFT JOIN snapshots s2 ON s1.symbol = s2.symbol AND s2.scan_id = ?
         WHERE s1.scan_id = ?
     """
-    params = [scan_old, scan_new]
+    params = [scan_new, scan_old]
     if symbols:
         placeholders = ",".join("?" * len(symbols))
         query += f" AND s1.symbol IN ({placeholders})"
-        params = [scan_old, scan_new] + symbols
+        params = [scan_new, scan_old] + symbols
 
     rows = conn.execute(query, params).fetchall()
     conn.close()
@@ -272,13 +303,16 @@ def get_oi_zscore(symbol: str, current_oi: float, lookback: int = 20) -> float:
 
 
 def get_lsr_deviation(symbol: str, current_lsr: float, lookback: int = 20) -> float:
-    """Deviation of current LSR from historical median. < -1 = crowd shorting, > 1 = crowd longing."""
+    """Z-score of current LSR vs recent history. < -1 = crowd shorting, > 1 = crowd longing."""
     series = get_symbol_series(symbol, "ls_ratio", lookback)
     if len(series) < 5 or current_lsr <= 0:
         return 0.0
     import statistics
     med = statistics.median(series)
-    return current_lsr - med
+    sigma = statistics.stdev(series) if len(series) > 1 else 0.0
+    if sigma <= 0:
+        return 0.0
+    return (current_lsr - med) / sigma
 
 
 def get_stats():
