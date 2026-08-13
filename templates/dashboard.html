@@ -56,7 +56,7 @@ td.sym .pin.on{opacity:1;color:var(--accent)}
 </head>
 <body>
 <header>
-  <h1><span class="dot" id="statusDot"></span><span data-i18n="title">资金费率扫描器</span><span style="font-size:9px;background:var(--accent);color:#000;padding:1px 5px;border-radius:3px;margin-left:6px;font-weight:700">v3</span></h1>
+  <h1><span class="dot" id="statusDot"></span><span data-i18n="title">资金费率扫描器</span><span style="font-size:9px;background:var(--accent);color:#000;padding:1px 5px;border-radius:3px;margin-left:6px;font-weight:700">v5</span></h1>
   <div class="status">
     <span><span data-i18n="pairs">交易对</span>: <b id="cnt">0</b></span>
     <span style="font-size:10px;color:var(--text2)"><span data-i18n="updated">更新</span>: <span id="time">--</span></span>
@@ -226,7 +226,7 @@ function update(arr,time){
   var hi=data.filter(function(c){return c.score>=60}).length;
   var ex=data.filter(function(c){return Math.abs(c.funding_rate||0)>=0.005}).length;
   var oiEx=data.filter(function(c){return c.oi_mc_ratio>=2}).length;
-  document.getElementById('v3info').innerHTML='<span>⚡ 高评分(≥60): <b style="color:var(--accent)">'+hi+'</b></span><span>🔥 极端费率(≥0.5%): <b style="color:var(--red)">'+ex+'</b></span><span>💥 OI/MC≥200%: <b style="color:var(--red)">'+oiEx+'</b></span><span style="color:var(--text2)">推送: '+(wsMode?'WebSocket 实时':'REST 轮询')+'</span><span style="color:var(--text2)">评分: v3 (深度+波动率)</span>';
+  document.getElementById('v3info').innerHTML='<span>⚡ 高评分(≥60): <b style="color:var(--accent)">'+hi+'</b></span><span>🔥 极端费率(≥0.5%): <b style="color:var(--red)">'+ex+'</b></span><span>💥 OI/MC≥200%: <b style="color:var(--red)">'+oiEx+'</b></span><span style="color:var(--text2)">推送: '+(wsMode?'WebSocket 实时':'REST 轮询')+'</span><span style="color:var(--text2)">评分: v5 (DBS+深度+波动率)</span>';
   render();updateBar();
 }
 async function poll(){try{var r=await fetch('/api/latest');var j=await r.json();if(auto)update(j.data||[],j.scan_time||'');}catch(e){}}
