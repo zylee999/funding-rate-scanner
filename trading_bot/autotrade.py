@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-trading_bot/autotrade.py  — v5 (2026-08-12)
-Binance Futures auto-trading bot — 200 USDT capital.
+trading_bot/autotrade.py  — long-only funding scanner execution bot
 
-Key fixes vs v4:
-  - calculate_position_size returns notional USD; open_position does NOT re-multiply leverage
-  - Both LONG and SHORT supported (direction driven by funding_rate sign)
-  - STOP_MARKET + TAKE_PROFIT_MARKET both use reduceOnly=True; missing SL aborts the trade
-  - Realized PnL sourced from fetch_my_trades (not unrealizedPnl)
-  - Hard filters: min |funding|, settlement window, EMA trend, ATR volatility, RSI
+Rule set:
+  - long only, max 4 concurrent positions
+  - no daily open-count limit; same symbol can only be opened once per day
+  - hard gates: score>=45 or bluechip exemption, |24h change|<=80%,
+    MC>=500k, no OI divergence, LS known and <=6, ADX14>=20, price>EMA50(1h)
+  - five signal tiers -> three sizing tiers (STRONG/MODERATE/WEAK)
+  - SL = max(2*ATR14, 5%), TP = max(4*ATR14, 8%)
+  - exchange-side SL/TP algo orders with -4130 residual cancel/re-place
 """
 
 import json
@@ -17,11 +18,11 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import mean, stdev
 from typing import Optional
 
 import ccxt
 import requests
+
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -38,113 +39,147 @@ def _load_env():
                     k, v = line.split("=", 1)
                     os.environ.setdefault(k.strip(), v.strip())
 
+
 _load_env()
 
-API_KEY    = os.environ.get("BINANCE_API_KEY", "")
+API_KEY = os.environ.get("BINANCE_API_KEY", "")
 API_SECRET = os.environ.get("BINANCE_API_SECRET", "")
 
-WORKDIR     = Path(__file__).parent
-STATE_FILE  = WORKDIR / "state.json"
+WORKDIR = Path(__file__).parent
+STATE_FILE = WORKDIR / "state.json"
 SCANNER_URL = "http://localhost:8080/api/latest"
 
-# ── Risk models ─────────────────────────────────────────────────────────────────
+# ── Risk models (daily loss cap only; open-count is not limited) ──────────────
 
-RISK_MODELS: dict[str, dict] = {
+RISK_MODELS = {
     "defensive": {
-        "risk_pct": 0.01, "daily_loss_cap": 0.02, "max_trades": 2,
-        "desc": "1% per trade, 2% daily cap",
+        "risk_pct": 0.01,
+        "daily_loss_cap": 0.02,
+        "desc": "1% risk per trade, 2% daily cap",
     },
     "balanced": {
-        "risk_pct": 0.02, "daily_loss_cap": 0.05, "max_trades": 2,
-        "desc": "2% per trade, 5% daily cap",
+        "risk_pct": 0.02,
+        "daily_loss_cap": 0.05,
+        "desc": "2% risk per trade, 5% daily cap",
     },
     "aggressive": {
-        "risk_pct": 0.03, "daily_loss_cap": 0.08, "max_trades": 1,
-        "desc": "3% per trade, 8% daily cap",
+        "risk_pct": 0.03,
+        "daily_loss_cap": 0.08,
+        "desc": "3% risk per trade, 8% daily cap",
     },
 }
 
-LEVERAGE             = 15
-MAX_SINGLE_POSITION  = 2
-MIN_SCORE            = 45
-FEES_TAKER           = 0.0005
-FEES_MAKER           = 0.0002
+MAX_POSITIONS = 4
+MIN_SCORE = 45
+MAX_CHG_24H = 80.0
+MIN_MC = 500_000
+LS_MAX = 6.0
 
-# ── Signal filters ──────────────────────────────────────────────────────────────
+# Bluechip exemption replaces the score>=45 gate only; every other hard gate
+# still applies.
+BLUECHIP_VOL = 100_000_000
+BLUECHIP_LS = 4.0
+BLUECHIP_FUNDING = 0.003
 
-MIN_FUNDING_ABS      = 0.0003   # |funding| must exceed 0.03% per 8h to be worth it
-SETTLE_WINDOW_MIN    = 1800     # 30 min — too close, slippage/spike risk
-SETTLE_WINDOW_MAX    = 14400    # 4 h  — too far, funding may flip before settlement
-EMA_PERIOD           = 20       # candles for trend EMA
-ATR_PERIOD           = 14       # candles for ATR
-RSI_PERIOD           = 14       # candles for RSI
-MAX_ATR_PCT          = 0.05     # skip if 1h ATR/price > 5 % (excessive volatility)
-RSI_OVERBOUGHT       = 72       # skip long above this
-RSI_OVERSOLD         = 28       # skip short below this
+OI_DIVERGENCE = -0.05
+ADX_MIN = 20
+EMA_TREND_PERIOD = 50
+ATR_PERIOD = 14
 
-# ── Exchange singleton ──────────────────────────────────────────────────────────
+SL_ATR_MULT = 2.0
+SL_MIN = 0.05
+TP_ATR_MULT = 4.0
+TP_MIN = 0.08
+EMERGENCY_LOSS_PCT = 0.08
+EXTREME_FUNDING_EXIT = 0.01
+
+# Five signal tiers -> three sizing tiers.
+SIGNAL_CONFIG = {
+    "STRONG": {"margin_pct": 0.10, "leverage": 10},
+    "MODERATE": {"margin_pct": 0.075, "leverage": 8},
+    "WEAK": {"margin_pct": 0.05, "leverage": 5},
+}
+
+FEES_TAKER = 0.0005
+FEES_MAKER = 0.0002
+
+
+# ── Exchange singleton ─────────────────────────────────────────────────────────
 
 _exchange: Optional[ccxt.Exchange] = None
+
 
 def get_exchange() -> ccxt.Exchange:
     global _exchange
     if _exchange is None:
         _exchange = ccxt.binance({
-            "apiKey":  API_KEY,
-            "secret":  API_SECRET,
+            "apiKey": API_KEY,
+            "secret": API_SECRET,
             "options": {"defaultType": "future"},
             "enableRateLimit": True,
         })
         _exchange.load_markets()
     return _exchange
 
-# ── ccxt symbol helper ──────────────────────────────────────────────────────────
 
 def to_ccxt_symbol(raw: str) -> str:
-    """'BTCUSDT' → 'BTC/USDT:USDT'"""
+    """'BTCUSDT' -> 'BTC/USDT:USDT'"""
     if "/" in raw:
         return raw
     if raw.endswith("USDT"):
-        base = raw[:-4]
-        return f"{base}/USDT:USDT"
+        return f"{raw[:-4]}/USDT:USDT"
     return raw
 
+
 def to_binance_symbol(raw: str) -> str:
-    """'BTC/USDT:USDT' → 'BTCUSDT'"""
+    """'BTC/USDT:USDT' -> 'BTCUSDT'"""
     return raw.replace("/USDT:USDT", "USDT").replace("/USDT", "USDT")
 
-# ── State ───────────────────────────────────────────────────────────────────────
+
+# ── State ──────────────────────────────────────────────────────────────────────
 
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text())
+            data = json.loads(STATE_FILE.read_text())
         except Exception:
-            pass
-    return {
-        "phase": 1, "model": "balanced",
-        "daily_start_balance": 0, "daily_loss": 0.0,
-        "daily_trades": 0, "last_reset": "",
-        "stopped": False, "consecutive_losses": 0,
-        "_defensive_wins": 0, "_agg_used": False,
-        "trade_log": [],
-    }
+            data = {}
+    else:
+        data = {}
+
+    data.setdefault("phase", 1)
+    data.setdefault("model", "balanced")
+    data.setdefault("daily_start_balance", 0)
+    data.setdefault("daily_loss", 0.0)
+    data.setdefault("daily_trades", 0)
+    data.setdefault("last_reset", "")
+    data.setdefault("stopped", False)
+    data.setdefault("consecutive_losses", 0)
+    data.setdefault("_defensive_wins", 0)
+    data.setdefault("_agg_used", False)
+    data.setdefault("opened_today", {"date": "", "symbols": []})
+    data.setdefault("trade_log", [])
+    return data
+
 
 def save_state(s: dict):
     STATE_FILE.write_text(json.dumps(s, indent=2, default=str))
+
 
 def reset_daily(s: dict, balance: float):
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if s.get("last_reset") != today:
         s["daily_start_balance"] = balance
-        s["daily_loss"]          = 0.0
-        s["daily_trades"]        = 0
-        s["last_reset"]          = today
-        s["stopped"]             = False
+        s["daily_loss"] = 0.0
+        s["daily_trades"] = 0
+        s["last_reset"] = today
+        s["stopped"] = False
+        s["opened_today"] = {"date": today, "symbols": []}
     if not s.get("daily_start_balance"):
         s["daily_start_balance"] = balance
+    if s.get("opened_today", {}).get("date") != today:
+        s["opened_today"] = {"date": today, "symbols": []}
 
-# ── Phase & model ───────────────────────────────────────────────────────────────
 
 def determine_model_and_phase(s: dict, balance: float) -> tuple[str, int]:
     if balance >= 700:
@@ -159,7 +194,7 @@ def determine_model_and_phase(s: dict, balance: float) -> tuple[str, int]:
     consecutive = s.get("consecutive_losses", 0)
 
     if s.get("model") == "aggressive" and s.get("_agg_used", False):
-        s["model"]    = "balanced"
+        s["model"] = "balanced"
         s["_agg_used"] = False
 
     if consecutive >= 3:
@@ -169,73 +204,64 @@ def determine_model_and_phase(s: dict, balance: float) -> tuple[str, int]:
         and consecutive == 0
         and s.get("_defensive_wins", 0) >= 2
     ):
-        s["model"]            = "balanced"
-        s["_defensive_wins"]  = 0
+        s["model"] = "balanced"
+        s["_defensive_wins"] = 0
     elif s.get("model") not in RISK_MODELS:
         s["model"] = "balanced"
 
     return s["model"], s["phase"]
 
-# ── Position sizing ─────────────────────────────────────────────────────────────
-
-def calculate_position_size(balance: float, stop_loss_pct: float, model: str = "balanced") -> float:
-    """
-    Returns NOTIONAL USD (the actual USD face value of the position).
-
-    Notional = (Balance × Risk%) / StopLoss%
-
-    The exchange margin required = Notional / Leverage.
-    Quantity (contracts) = Notional / MarkPrice.
-
-    This function must NOT be confused with margin or quantity.
-    Callers must NOT multiply by LEVERAGE again.
-    """
-    cfg = RISK_MODELS.get(model, RISK_MODELS["balanced"])
-    risk_amount  = balance * cfg["risk_pct"]
-    effective_sl = min(max(stop_loss_pct, 0.001), 0.20)
-    notional     = risk_amount / effective_sl
-    # Guard: notional > balance × leverage would require more margin than we have
-    max_notional = balance * LEVERAGE * 0.90      # 10% headroom
-    return round(min(notional, max_notional, 500.0), 2)   # hard cap $500
-
-# ── Risk checks ─────────────────────────────────────────────────────────────────
 
 def check_circuit_breaker(s: dict, balance: float) -> bool:
-    cfg      = RISK_MODELS.get(s.get("model", "balanced"), RISK_MODELS["balanced"])
+    cfg = RISK_MODELS.get(s.get("model", "balanced"), RISK_MODELS["balanced"])
     start_bal = s.get("daily_start_balance") or balance
-    loss_pct  = s.get("daily_loss", 0.0) / max(start_bal, 1.0)
+    loss_pct = s.get("daily_loss", 0.0) / max(start_bal, 1.0)
     if loss_pct >= cfg["daily_loss_cap"]:
         s["stopped"] = True
         save_state(s)
         return True
     return False
 
-def validate_trade(s: dict, balance: float, notional: float) -> tuple[bool, str]:
+
+def validate_trade(s: dict, balance: float, margin_usd: float) -> tuple[bool, str]:
     if s.get("stopped"):
-        return False, "stopped — daily loss cap triggered"
-    cfg = RISK_MODELS.get(s.get("model", "balanced"), RISK_MODELS["balanced"])
-    if s.get("daily_trades", 0) >= cfg["max_trades"]:
-        return False, f"max {cfg['max_trades']} trades for model={s.get('model')}"
-    risk_amount  = balance * cfg["risk_pct"]
-    fee_rt       = notional * (FEES_TAKER + FEES_TAKER)
-    if fee_rt > risk_amount * 0.20:
-        return False, f"fees ${fee_rt:.2f} > 20% of risk ${risk_amount:.2f}"
+        return False, "stopped - daily loss cap triggered"
+    if margin_usd > balance * 0.9:
+        return False, f"margin ${margin_usd:.2f} exceeds 90% of balance"
     return True, "ok"
 
-# ── Technical indicators (via ccxt OHLCV) ───────────────────────────────────────
+
+# ── Position sizing ────────────────────────────────────────────────────────────
+
+def position_params(balance: float, signal: str) -> tuple[float, float, int]:
+    """
+    Returns (notional_usd, margin_usd, leverage).
+
+    STRONG: 10% margin @ 10x = 100% balance notional
+    MODERATE: 7.5% margin @ 8x = 60% balance notional
+    WEAK: 5% margin @ 5x = 25% balance notional
+    """
+    cfg = SIGNAL_CONFIG.get(signal, SIGNAL_CONFIG["WEAK"])
+    margin = round(balance * cfg["margin_pct"], 2)
+    notional = round(margin * cfg["leverage"], 2)
+    return notional, margin, cfg["leverage"]
+
+
+# ── Technical indicators (1h OHLCV) ───────────────────────────────────────────
 
 def _ema(values: list[float], period: int) -> float:
-    """Exponential moving average of the last `period` values."""
+    if not values:
+        return 0.0
     if len(values) < period:
-        return mean(values) if values else 0.0
-    k   = 2.0 / (period + 1)
-    ema = mean(values[:period])
+        return sum(values) / len(values)
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
     for v in values[period:]:
         ema = v * k + ema * (1 - k)
     return ema
 
-def _atr(ohlcv: list[list], period: int = 14) -> float:
-    """Average True Range over the last `period` candles."""
+
+def _atr(ohlcv: list[list], period: int = ATR_PERIOD) -> float:
     trs = []
     for i in range(1, len(ohlcv)):
         h, l, pc = ohlcv[i][2], ohlcv[i][3], ohlcv[i - 1][4]
@@ -243,239 +269,231 @@ def _atr(ohlcv: list[list], period: int = 14) -> float:
     if not trs:
         return 0.0
     recent = trs[-period:]
-    return mean(recent)
+    return sum(recent) / len(recent)
 
-def _rsi(closes: list[float], period: int = 14) -> float:
-    """Wilder RSI."""
-    if len(closes) < period + 1:
-        return 50.0
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(d, 0))
-        losses.append(max(-d, 0))
-    ag = mean(gains[-period:])
-    al = mean(losses[-period:])
-    if al == 0:
-        return 100.0
-    rs = ag / al
-    return 100.0 - 100.0 / (1.0 + rs)
+
+def _adx(highs: list[float], lows: list[float], closes: list[float], period: int = ATR_PERIOD) -> float:
+    n = len(highs)
+    if n < period * 2 + 1:
+        return 0.0
+
+    trs, pdms, ndms = [], [], []
+    for i in range(1, n):
+        up = highs[i] - highs[i - 1]
+        down = lows[i - 1] - lows[i]
+        plus = up if (up > down and up > 0) else 0.0
+        minus = down if (down > up and down > 0) else 0.0
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+        pdms.append(plus)
+        ndms.append(minus)
+
+    atr = sum(trs[:period]) / period
+    pdi = sum(pdms[:period]) / period
+    ndi = sum(ndms[:period]) / period
+
+    def _dx(p: float, nd: float) -> float:
+        total = p + nd
+        return 100.0 * abs(p - nd) / total if total > 0 else 0.0
+
+    adx = _dx(pdi, ndi)
+    for i in range(period, len(trs)):
+        atr = (atr * (period - 1) + trs[i]) / period
+        pdi = (pdi * (period - 1) + pdms[i]) / period
+        ndi = (ndi * (period - 1) + ndms[i]) / period
+        adx = (adx * (period - 1) + _dx(pdi, ndi)) / period
+    return adx
+
 
 def fetch_technicals(symbol: str) -> dict:
-    """
-    Fetch 1h OHLCV and return:
-      ema20, atr14, atr_pct, rsi14, last_close, trend ('up'/'down'/'flat')
-
-    Uses conservative fallback (all-pass) on any error so one bad API call
-    does not block all trades.
-    """
+    """Fetch 1h OHLCV and return ADX14/EMA50/ATR14. Fails closed on API errors."""
     try:
-        ex     = get_exchange()
-        sym    = to_ccxt_symbol(symbol)
-        bars   = ex.fetch_ohlcv(sym, timeframe="1h", limit=EMA_PERIOD + RSI_PERIOD + 5)
-        if not bars or len(bars) < 10:
+        ex = get_exchange()
+        sym = to_ccxt_symbol(symbol)
+        bars = ex.fetch_ohlcv(sym, timeframe="1h", limit=100)
+        if not bars or len(bars) < 60:
             return {}
 
-        closes = [b[4] for b in bars]
-        last   = closes[-1]
-        ema    = _ema(closes, EMA_PERIOD)
-        atr    = _atr(bars, ATR_PERIOD)
-        rsi    = _rsi(closes, RSI_PERIOD)
+        highs = [float(b[2]) for b in bars]
+        lows = [float(b[3]) for b in bars]
+        closes = [float(b[4]) for b in bars]
+        last = closes[-1]
+        ema50 = _ema(closes, EMA_TREND_PERIOD)
+        atr = _atr(bars, ATR_PERIOD)
+        adx = _adx(highs, lows, closes, ATR_PERIOD)
         atr_pct = atr / last if last > 0 else 0.0
 
-        if last > ema * 1.005:
-            trend = "up"
-        elif last < ema * 0.995:
-            trend = "down"
-        else:
-            trend = "flat"
-
         return {
-            "ema20":      round(ema, 6),
-            "atr14":      round(atr, 6),
-            "atr_pct":    round(atr_pct, 4),
-            "rsi14":      round(rsi, 1),
-            "last_close": round(last, 6),
-            "trend":      trend,
+            "ema50": ema50,
+            "last_close": last,
+            "atr14": atr,
+            "atr_pct": atr_pct,
+            "adx14": adx,
+            "price_above_ema50": last > ema50,
+            "adx_ok": adx >= ADX_MIN,
         }
     except Exception as e:
         sys.stderr.write(f"[technicals] {symbol} error: {e}\n")
         return {}
 
-# ── Entry signal ────────────────────────────────────────────────────────────────
+
+# ── Entry signal ───────────────────────────────────────────────────────────────
 
 def analyze_opportunity(
     coin: dict,
-    positions: list[dict],
+    held: list[str],
+    opened_today: list[str],
     balance: float,
-    model: str,
 ) -> tuple[Optional[dict], list[str]]:
-    """
-    Returns (opportunity_dict, skip_reasons).
-    opportunity_dict is None if the trade should be skipped.
-
-    Direction:
-      funding_rate > 0  →  longs pay shorts  →  we go SHORT (earn funding)
-      funding_rate < 0  →  shorts pay longs  →  we go LONG  (earn funding)
-    """
-    score     = coin.get("score", 0)
-    funding   = coin.get("funding_rate", 0.0)
-    oi_mc     = coin.get("oi_mc_pct", 0.0)
-    ls        = coin.get("ls_ratio") or 1.0
-    chg24     = coin.get("price_change_pct", 0.0)
-    mc        = coin.get("market_cap", 0)
-    countdown = coin.get("countdown_sec", 0)
-    symbol    = coin.get("symbol", "")
-    dbs       = coin.get("dbs", 0.0)
-
+    symbol = coin.get("symbol", "")
+    score = float(coin.get("score") or 0)
+    funding = float(coin.get("funding_rate") or 0)
+    chg24 = float(coin.get("price_change_pct") or 0)
+    mc = float(coin.get("market_cap") or 0)
+    volume = float(coin.get("volume_24h") or 0)
+    oi_mc = float(coin.get("oi_mc_ratio") or 0)
+    if oi_mc <= 0:
+        oi_mc = float(coin.get("oi_mc_pct") or 0) / 100
+    ls = float(coin.get("ls_ratio") or 0)
+    oi_delta = coin.get("oi_delta")
     skip: list[str] = []
 
-    # ── Hard gate 1: score ──
-    if score < MIN_SCORE:
-        return None, [f"score {score:.1f} < {MIN_SCORE}"]
-
-    # ── Hard gate 2: minimum funding magnitude ──
-    if abs(funding) < MIN_FUNDING_ABS:
-        return None, [f"|funding| {abs(funding):.4%} < {MIN_FUNDING_ABS:.4%}"]
-
-    # ── Hard gate 3: settlement window ──
-    if countdown > 0:
-        if countdown < SETTLE_WINDOW_MIN:
-            return None, [f"too close to settlement ({countdown}s < {SETTLE_WINDOW_MIN}s)"]
-        if countdown > SETTLE_WINDOW_MAX:
-            return None, [f"too far from settlement ({countdown}s > {SETTLE_WINDOW_MAX}s)"]
-
-    # ── Hard gate 4: basic sanity ──
-    if abs(chg24) > 80:
-        return None, [f"24h extreme move ({chg24:.0f}%)"]
-    if mc > 0 and mc < 500_000:
-        return None, ["market cap too small"]
-
-    # ── Hard gate 5: already holding this symbol ──
-    held = [to_binance_symbol(p["symbol"]) for p in positions]
+    # Already held / already opened today.
     if symbol in held:
-        return None, ["already in position"]
+        return None, ["already held"]
+    if symbol in opened_today:
+        return None, ["opened today already"]
 
-    # ── Direction ──
-    direction = "sell" if funding > 0 else "buy"   # short when positive funding
+    # Bluechip exemption: only replaces the score gate.
+    bluechip = (
+        volume >= BLUECHIP_VOL
+        and 0 < ls < BLUECHIP_LS
+        and abs(funding) <= BLUECHIP_FUNDING
+    )
+    if score < MIN_SCORE and not bluechip:
+        return None, [f"score {score:.1f} < {MIN_SCORE} and no bluechip exemption"]
 
-    # ── Hard gate 6: DBS regime vs direction ──
-    # A state (strong bull drive): don't short
-    # B state (strong bear drive): don't long
-    market_state = coin.get("market_state", "N")
-    if market_state == "A" and direction == "sell":
-        return None, ["A-state: strong bull drive, skip short"]
-    if market_state == "B" and direction == "buy":
-        return None, ["B-state: strong bear drive, skip long"]
+    if abs(chg24) > MAX_CHG_24H:
+        return None, [f"24h extreme move ({chg24:.0f}%)"]
 
-    # ── Hard gate 7: technical filters ──
+    if mc <= 0 or mc < MIN_MC:
+        return None, [f"market cap ${mc:,.0f} < ${MIN_MC:,.0f}"]
+
+    # OI divergence: OI shrinking while price rises.
+    if oi_delta is not None and oi_delta < OI_DIVERGENCE and chg24 > 0:
+        return None, [f"OI divergence: oi_delta={oi_delta:.2%}, price up {chg24:.1f}%"]
+
+    # Long/short must be known and not over-crowded.
+    if ls <= 0 or ls > LS_MAX:
+        return None, [f"LS unknown or too crowded ({ls:.2f})"]
+
     tech = fetch_technicals(symbol)
-    if tech:
-        atr_pct = tech.get("atr_pct", 0.0)
-        rsi     = tech.get("rsi14", 50.0)
-        trend   = tech.get("trend", "flat")
+    if not tech:
+        return None, ["technical data unavailable (ADX/EMA50 gate failed closed)"]
+    if not tech.get("adx_ok"):
+        return None, [f"ADX {tech.get('adx14', 0):.1f} < {ADX_MIN}"]
+    if not tech.get("price_above_ema50"):
+        return None, ["price below EMA50(1h)"]
 
-        if atr_pct > MAX_ATR_PCT:
-            return None, [f"ATR {atr_pct:.2%} > {MAX_ATR_PCT:.0%} (too volatile)"]
+    # Five-tier signal grading, highest priority first.
+    strong = oi_mc > 10 and funding < -0.003 and ls < 1.5
+    moderate = oi_mc > 10 and ls > 4 and -5 <= chg24 <= 5
+    weak_bias = score > 55 and oi_mc > 5
+    weak_safe = score > 50 and mc > 5_000_000
 
-        # Trend alignment: short into up-trend is fine (funding arb),
-        # but avoid shorting when RSI already overbought (further squeeze risk)
-        if direction == "sell" and rsi > RSI_OVERBOUGHT:
-            return None, [f"RSI {rsi:.0f} overbought, skip short (momentum trap)"]
-        if direction == "buy" and rsi < RSI_OVERSOLD:
-            return None, [f"RSI {rsi:.0f} oversold, skip long (further dump risk)"]
+    if strong:
+        signal, tier, reason = "STRONG", "STRONG", (
+            f"STRONG: OI/MC={oi_mc:.0%} fund={funding:.3%} LS={ls:.2f}"
+        )
+    elif moderate:
+        signal, tier, reason = "MODERATE", "MODERATE", (
+            f"MODERATE: OI/MC={oi_mc:.0%} LS={ls:.2f} chg24={chg24:.1f}%"
+        )
+    elif weak_bias:
+        signal, tier, reason = "WEAK", "WEAK-bias", (
+            f"WEAK-bias: score={score:.1f} OI/MC={oi_mc:.0%}"
+        )
+    elif weak_safe:
+        signal, tier, reason = "WEAK", "WEAK-safe", (
+            f"WEAK-safe: score={score:.1f} MC=${mc:,.0f}"
+        )
+    elif bluechip:
+        signal, tier, reason = "WEAK", "WEAK-bluechip", (
+            f"WEAK-bluechip: vol=${volume:,.0f} LS={ls:.2f} fund={funding:.3%}"
+        )
     else:
-        tech = {}
+        return None, ["no signal grade matched"]
 
-    # ── Conviction grading + stop loss ──
-    if oi_mc > 1000 and abs(funding) > 0.003:
-        conviction  = "STRONG"
-        stop_pct    = 0.07
-        reason      = f"extreme: OI/MC={oi_mc:.0f}% fund={funding:.3%}"
-    elif oi_mc > 500 and abs(funding) > 0.0015:
-        conviction  = "MODERATE"
-        stop_pct    = 0.09
-        reason      = f"elevated: OI/MC={oi_mc:.0f}% fund={funding:.3%}"
-    elif score > 55 and oi_mc > 300:
-        conviction  = "WEAK"
-        stop_pct    = 0.11
-        reason      = f"signal: score={score:.0f} OI/MC={oi_mc:.0f}%"
-    else:
-        return None, ["no clear conviction"]
-
-    notional = calculate_position_size(balance, stop_pct, model)
+    notional, margin, leverage = position_params(balance, signal)
+    sl_pct = max(SL_ATR_MULT * tech["atr_pct"], SL_MIN)
+    tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
 
     return {
-        "symbol":        symbol,
-        "direction":     direction,
-        "conviction":    conviction,
-        "notional_usd":  notional,
-        "stop_loss_pct": stop_pct,
-        "score":         score,
-        "funding":       funding,
-        "oi_mc":         oi_mc,
-        "ls_ratio":      ls,
-        "reason":        reason,
-        "tech":          tech,
+        "symbol": symbol,
+        "direction": "buy",
+        "signal": signal,
+        "tier": tier,
+        "notional_usd": notional,
+        "margin_usd": margin,
+        "leverage": leverage,
+        "stop_loss_pct": sl_pct,
+        "take_profit_pct": tp_pct,
+        "score": score,
+        "funding": funding,
+        "oi_mc": oi_mc,
+        "ls_ratio": ls,
+        "reason": reason,
+        "tech": tech,
     }, []
 
-# ── Exit logic ──────────────────────────────────────────────────────────────────
+
+# ── Exit logic ─────────────────────────────────────────────────────────────────
 
 def check_exit(pos: dict, coins: list[dict]) -> tuple[bool, str]:
-    """
-    Evaluate whether to close an existing position based on live data.
-    unrealizedPnl is only used for the decision, NOT for PnL accounting.
-    """
-    sym          = to_binance_symbol(pos.get("symbol", ""))
-    side         = pos.get("side", "long")       # 'long' or 'short'
-    entry        = float(pos.get("entryPrice", 0) or 0)
-    unrealized   = float(pos.get("unrealizedPnl", 0) or 0)
+    """Long-only exit rules: ATR TP fallback, -8% emergency, extreme funding."""
+    sym = to_binance_symbol(pos.get("symbol", ""))
+    entry = float(pos.get("entryPrice", 0) or 0)
+    pnl_pct = 0.0
+    funding_now = 0.0
 
-    cur_mark  = 0.0
-    fund_now  = 0.0
+    cur = 0.0
     for c in coins:
         if c.get("symbol") == sym:
-            cur_mark = float(c.get("mark_price", 0) or 0)
-            fund_now = float(c.get("funding_rate", 0) or 0)
+            cur = float(c.get("mark_price") or 0)
+            funding_now = float(c.get("funding_rate") or 0)
             break
 
-    if cur_mark > 0 and entry > 0:
-        raw_pct = (cur_mark - entry) / entry
-        pct     = raw_pct if side == "long" else -raw_pct
+    if cur > 0 and entry > 0:
+        pnl_pct = (cur - entry) / entry
 
-        # Take profit
-        if pct > 0.15:
-            return True, f"TP +{pct:.1%}"
+        if pnl_pct <= -EMERGENCY_LOSS_PCT:
+            return True, f"emergency close {pnl_pct:.1%}"
 
-        # Emergency stop (second layer before the exchange SL fires)
-        if pct < -0.08:
-            return True, f"emergency close {pct:.1%}"
+        tech = fetch_technicals(sym)
+        if tech and tech.get("atr_pct", 0) > 0:
+            tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
+            if pnl_pct >= tp_pct:
+                return True, f"ATR TP {pnl_pct:.1%} >= {tp_pct:.1%}"
 
-    # Funding rate flipped or turned extreme — exit before being on the wrong side
-    if abs(fund_now) > 0.012:
-        return True, f"extreme funding {fund_now:.3%} — exit"
-
-    # Funding direction flipped against our position
-    if side == "short" and fund_now < -0.0003:
-        return True, f"funding flipped negative ({fund_now:.4%}) while short — exit"
-    if side == "long" and fund_now > 0.0003:
-        return True, f"funding flipped positive ({fund_now:.4%}) while long — exit"
+    # Long only: positive funding above 1% means we are paying too much.
+    if funding_now > EXTREME_FUNDING_EXIT:
+        return True, f"extreme funding {funding_now:.2%} - exit before settlement"
 
     return False, ""
 
-# ── Realized PnL from trades ────────────────────────────────────────────────────
+
+# ── Realized PnL ───────────────────────────────────────────────────────────────
 
 def fetch_realized_pnl(symbol: str, since_ms: int) -> float:
-    """
-    Sum realized PnL from closed trades since `since_ms`.
-    Uses ccxt fetch_my_trades which returns the 'realizedPnl' field from Binance.
-    Returns 0.0 on any failure (non-fatal).
-    """
     try:
-        ex     = get_exchange()
-        sym    = to_ccxt_symbol(symbol)
+        ex = get_exchange()
+        sym = to_ccxt_symbol(symbol)
         trades = ex.fetch_my_trades(sym, since=since_ms, limit=50)
-        total  = 0.0
+        total = 0.0
         for t in trades:
             info = t.get("info", {})
             rpnl = info.get("realizedPnl") or info.get("realizedPNL")
@@ -491,10 +509,6 @@ def fetch_realized_pnl(symbol: str, since_ms: int) -> float:
 
 
 def recalculate_daily_loss(state: dict) -> None:
-    """
-    Reconcile daily_loss against realized income so stop-triggered losses
-    between bot runs are not missed.
-    """
     try:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         incomes = get_exchange().fetch_income_history("USDT", limit=200)
@@ -513,126 +527,154 @@ def recalculate_daily_loss(state: dict) -> None:
     except Exception as e:
         sys.stderr.write(f"[pnl] recalculate_daily_loss: {e}\n")
 
-# ── Order execution ─────────────────────────────────────────────────────────────
 
-def open_position(symbol: str, direction: str, notional_usd: float, stop_loss_pct: float) -> dict:
+# ── Order execution ────────────────────────────────────────────────────────────
+
+def _is_4130(e: Exception) -> bool:
+    msg = str(e)
+    return "-4130" in msg or "ReduceOnly Order is rejected" in msg or "residual" in msg.lower()
+
+
+def _cancel_open_orders(ex: ccxt.Exchange, sym: str):
+    try:
+        for o in ex.fetch_open_orders(sym):
+            try:
+                ex.cancel_order(o["id"], sym)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _place_bracket(
+    ex: ccxt.Exchange,
+    sym: str,
+    qty: float,
+    sl_px: float,
+    tp_px: float,
+) -> tuple[Optional[dict], Optional[dict]]:
     """
-    Open a position.
+    Place STOP_MARKET + TAKE_PROFIT_MARKET together.
 
-    Parameters
-    ----------
-    symbol       : e.g. 'BTCUSDT'
-    direction    : 'buy' (long) or 'sell' (short)
-    notional_usd : face value in USD (NOT margin, NOT post-leverage size)
-                   quantity = notional_usd / mark_price
-    stop_loss_pct: fractional distance for SL (0.07 = 7%)
-
-    STOP_MARKET and TAKE_PROFIT_MARKET orders are placed immediately after.
-    If either bracket order fails the entry is cancelled/closed and an exception raised.
+    On -4130/residual errors, cancel all residual orders and retry the whole
+    bracket once. TP-only non-4130 failure is non-fatal (SL is already live).
     """
-    ex  = get_exchange()
+    sl_side = "sell"
+    last_err: Optional[Exception] = None
+
+    for _attempt in range(2):
+        try:
+            sl = ex.create_order(
+                sym, "stop_market", sl_side, qty,
+                params={
+                    "stopPrice": sl_px,
+                    "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
+                    "priceProtect": True,
+                },
+            )
+            try:
+                tp = ex.create_order(
+                    sym, "take_profit_market", sl_side, qty,
+                    params={
+                        "stopPrice": tp_px,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                        "priceProtect": True,
+                    },
+                )
+                return sl, tp
+            except Exception as e:
+                if _is_4130(e):
+                    _cancel_open_orders(ex, sym)
+                    last_err = e
+                    continue
+                sys.stderr.write(f"[warn] TP placement failed (SL remains): {e}\n")
+                return sl, None
+        except Exception as e:
+            if _is_4130(e):
+                _cancel_open_orders(ex, sym)
+                last_err = e
+                continue
+            raise
+
+    raise RuntimeError(f"SL/TP placement failed after residual retry: {last_err}")
+
+
+def open_position(
+    symbol: str,
+    notional_usd: float,
+    leverage: int,
+    stop_loss_pct: float,
+    take_profit_pct: float,
+) -> dict:
+    ex = get_exchange()
     sym = to_ccxt_symbol(symbol)
 
-    # Set leverage first
     try:
-        ex.set_leverage(LEVERAGE, sym)
+        ex.set_leverage(leverage, sym)
     except Exception as e:
         sys.stderr.write(f"[open] set_leverage warning: {e}\n")
 
-    # Current mark price
     ticker = ex.fetch_ticker(sym)
-    price  = float(ticker["last"] or ticker["close"] or 0)
+    price = float(ticker["last"] or ticker["close"] or 0)
     if price <= 0:
         raise ValueError(f"Could not determine price for {symbol}")
 
-    # Quantity in contracts (notional / price — no leverage here)
     qty_raw = notional_usd / price
-    qty     = float(ex.amount_to_precision(sym, qty_raw))
+    qty = float(ex.amount_to_precision(sym, qty_raw))
     if qty <= 0:
         raise ValueError(f"Computed quantity is zero for {symbol} notional={notional_usd}")
 
-    # ── Entry order (limit → market fallback) ──
+    # Entry: limit then market fallback.
     entry_order = None
-    open_price  = price
+    open_price = price
     try:
-        slippage    = 0.0005  # 0.05% offset for immediate fill
-        limit_px    = price * (1 - slippage) if direction == "buy" else price * (1 + slippage)
-        limit_px    = float(ex.price_to_precision(sym, limit_px))
-        entry_order = ex.create_order(sym, "limit", direction, qty, limit_px)
+        limit_px = float(ex.price_to_precision(sym, price * 0.999))
+        entry_order = ex.create_order(sym, "limit", "buy", qty, limit_px)
         time.sleep(3)
         o = ex.fetch_order(entry_order["id"], sym)
         if o["status"] != "closed":
             ex.cancel_order(entry_order["id"], sym)
-            entry_order = ex.create_order(sym, "market", direction, qty)
+            entry_order = ex.create_order(sym, "market", "buy", qty)
     except Exception:
-        entry_order = ex.create_order(sym, "market", direction, qty)
+        entry_order = ex.create_order(sym, "market", "buy", qty)
 
     open_price = float(entry_order.get("average") or entry_order.get("price") or price)
-    cost       = float(entry_order.get("cost") or open_price * qty)
-    open_ts    = int(time.time() * 1000)
+    cost = float(entry_order.get("cost") or open_price * qty)
+    open_ts = int(time.time() * 1000)
 
-    # ── Stop loss (STOP_MARKET, reduceOnly) ──
-    sl_px   = open_price * (1 - stop_loss_pct) if direction == "buy" else open_price * (1 + stop_loss_pct)
-    sl_px   = float(ex.price_to_precision(sym, sl_px))
-    sl_side = "sell" if direction == "buy" else "buy"
+    sl_px = float(ex.price_to_precision(sym, open_price * (1 - stop_loss_pct)))
+    tp_px = float(ex.price_to_precision(sym, open_price * (1 + take_profit_pct)))
 
     try:
-        ex.create_order(
-            sym, "stop_market", sl_side, qty,
-            params={
-                "stopPrice": sl_px,
-                "reduceOnly": True,
-                "workingType": "MARK_PRICE",
-                "priceProtect": True,
-            },
-        )
+        sl_order, tp_order = _place_bracket(ex, sym, qty, sl_px, tp_px)
     except Exception as e:
-        # SL placement failed — close the entry immediately, never run naked
-        sys.stderr.write(f"[CRITICAL] SL placement failed for {symbol}: {e} — closing entry\n")
+        # SL could not be verified: close the entry immediately.
+        sys.stderr.write(f"[CRITICAL] SL placement failed for {symbol}: {e} - closing entry\n")
         try:
-            close_side = "sell" if direction == "buy" else "buy"
-            ex.create_order(sym, "market", close_side, qty, params={"reduceOnly": True})
+            ex.create_order(sym, "market", "sell", qty, params={"reduceOnly": True})
         except Exception as ce:
             sys.stderr.write(f"[CRITICAL] emergency close also failed: {ce}\n")
         raise RuntimeError(f"SL failed for {symbol}: {e}") from e
 
-    # ── Take profit (TAKE_PROFIT_MARKET, reduceOnly) ──
-    tp_pct  = stop_loss_pct * 2.5    # 2.5:1 reward/risk minimum
-    tp_px   = open_price * (1 + tp_pct) if direction == "buy" else open_price * (1 - tp_pct)
-    tp_px   = float(ex.price_to_precision(sym, tp_px))
-    try:
-        ex.create_order(
-            sym, "take_profit_market", sl_side, qty,
-            params={
-                "stopPrice": tp_px,
-                "reduceOnly": True,
-                "workingType": "MARK_PRICE",
-                "priceProtect": True,
-            },
-        )
-    except Exception as e:
-        # TP failure is non-fatal — SL is already in place
-        sys.stderr.write(f"[warn] TP placement failed for {symbol}: {e}\n")
-
     return {
-        "symbol":      symbol,
+        "symbol": symbol,
         "ccxt_symbol": sym,
-        "side":        "long" if direction == "buy" else "short",
+        "side": "long",
         "entry_price": open_price,
         "notional_usd": cost,
-        "quantity":    qty,
-        "stop_loss":   sl_px,
+        "quantity": qty,
+        "leverage": leverage,
+        "stop_loss": sl_px,
         "take_profit": tp_px,
-        "open_ts_ms":  open_ts,
-        "time":        datetime.now(timezone.utc).isoformat(),
+        "open_ts_ms": open_ts,
+        "time": datetime.now(timezone.utc).isoformat(),
     }
 
+
 def close_position(symbol: str) -> int:
-    """
-    Close all open contracts for `symbol`.
-    Returns close timestamp (ms) for realized PnL look-up.
-    """
-    ex      = get_exchange()
+    ex = get_exchange()
     sym_ccxt = to_ccxt_symbol(symbol)
     close_ts = int(time.time() * 1000)
 
@@ -645,41 +687,35 @@ def close_position(symbol: str) -> int:
         contracts = abs(float(p.get("contracts", 0) or 0))
         if contracts <= 0:
             continue
-        pos_side  = p.get("side", "long")
-        close_dir = "sell" if pos_side == "long" else "buy"
+        close_dir = "sell" if p.get("side", "long") == "long" else "buy"
 
-        # Cancel open SL/TP orders first to avoid conflict
-        try:
-            open_orders = ex.fetch_open_orders(sym_ccxt)
-            for o in open_orders:
-                try:
-                    ex.cancel_order(o["id"], sym_ccxt)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        _cancel_open_orders(ex, sym_ccxt)
 
-        # Try limit close (maker rebate), fall back to market
         try:
-            t     = ex.fetch_ticker(sym_ccxt)
-            lp    = float(t["bid"] if close_dir == "sell" else t["ask"])
-            lp    = float(ex.price_to_precision(sym_ccxt, lp))
-            lo    = ex.create_order(sym_ccxt, "limit", close_dir, contracts, lp,
-                                    params={"reduceOnly": True})
+            t = ex.fetch_ticker(sym_ccxt)
+            lp = float(t["bid"] if close_dir == "sell" else t["ask"])
+            lp = float(ex.price_to_precision(sym_ccxt, lp))
+            lo = ex.create_order(
+                sym_ccxt, "limit", close_dir, contracts, lp,
+                params={"reduceOnly": True},
+            )
             time.sleep(2)
             o_check = ex.fetch_order(lo["id"], sym_ccxt)
             if o_check["status"] != "closed":
                 ex.cancel_order(lo["id"], sym_ccxt)
                 raise Exception("limit close not filled")
         except Exception:
-            ex.create_order(sym_ccxt, "market", close_dir, contracts,
-                            params={"reduceOnly": True})
+            ex.create_order(
+                sym_ccxt, "market", close_dir, contracts,
+                params={"reduceOnly": True},
+            )
 
     return close_ts
 
-# ── Scanner feed ────────────────────────────────────────────────────────────────
 
-def get_scanner_top(n: int = 15) -> list[dict]:
+# ── Scanner feed ───────────────────────────────────────────────────────────────
+
+def get_scanner_top(n: int = 30) -> list[dict]:
     try:
         r = requests.get(SCANNER_URL, timeout=10)
         payload = r.json()
@@ -690,53 +726,53 @@ def get_scanner_top(n: int = 15) -> list[dict]:
         sys.stderr.write(f"[scanner] get_scanner_top: {e}\n")
         return []
 
+
 def get_balance() -> float:
     b = get_exchange().fetch_balance()
     return float((b.get("USDT") or {}).get("free", 0) or 0)
+
 
 def get_active_positions() -> list[dict]:
     raw = get_exchange().fetch_positions()
     return [p for p in raw if abs(float(p.get("contracts", 0) or 0)) > 0]
 
-# ── Main loop ───────────────────────────────────────────────────────────────────
+
+# ── Main loop ──────────────────────────────────────────────────────────────────
 
 def run():
-    state    = load_state()
-    balance  = get_balance()
+    state = load_state()
+    balance = get_balance()
     reset_daily(state, balance)
     recalculate_daily_loss(state)
 
     model, phase = determine_model_and_phase(state, balance)
-    positions    = get_active_positions()
-    coins        = get_scanner_top(15)
+    positions = get_active_positions()
+    coins = get_scanner_top(30)
 
     if not coins:
-        print("[autotrade] No scanner data — aborting")
+        print("[autotrade] No scanner data - aborting")
         return
 
-    # ── Step 1: Exit check ──────────────────────────────────────────────────────
+    # Step 1: exits.
     for pos in positions:
-        raw_sym  = to_binance_symbol(pos.get("symbol", ""))
-        should   = False
-        reason_c = ""
-
+        raw_sym = to_binance_symbol(pos.get("symbol", ""))
         try:
-            should, reason_c = check_exit(pos, coins)
+            should_close, reason = check_exit(pos, coins)
         except Exception as e:
             sys.stderr.write(f"[exit-check] {raw_sym}: {e}\n")
+            continue
 
-        if should:
-            print(f"[autotrade] CLOSE {raw_sym}: {reason_c}")
+        if should_close:
+            print(f"[autotrade] CLOSE {raw_sym}: {reason}")
             try:
-                close_ts  = close_position(raw_sym)
-                open_ts   = int(pos.get("_open_ts_ms", close_ts - 3_600_000))
-                rpnl      = fetch_realized_pnl(raw_sym, since_ms=open_ts)
-
+                close_ts = close_position(raw_sym)
+                open_ts = int(pos.get("_open_ts_ms", close_ts - 3_600_000))
+                rpnl = fetch_realized_pnl(raw_sym, since_ms=open_ts)
                 print(f"[autotrade] realized PnL {raw_sym}: ${rpnl:.4f}")
 
                 if rpnl < 0:
                     state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
-                    state["daily_loss"]         = state.get("daily_loss", 0.0) + abs(rpnl)
+                    state["daily_loss"] = state.get("daily_loss", 0.0) + abs(rpnl)
                     if state.get("model") == "defensive":
                         state["_defensive_wins"] = 0
                 else:
@@ -745,107 +781,106 @@ def run():
                         state["_defensive_wins"] = state.get("_defensive_wins", 0) + 1
 
                 state["trade_log"].append({
-                    "action":       "close",
-                    "symbol":       raw_sym,
-                    "reason":       reason_c,
+                    "action": "close",
+                    "symbol": raw_sym,
+                    "reason": reason,
                     "realized_pnl": rpnl,
-                    "time":         datetime.now(timezone.utc).isoformat(),
+                    "time": datetime.now(timezone.utc).isoformat(),
                 })
             except Exception as e:
                 sys.stderr.write(f"[close] {raw_sym} failed: {e}\n")
 
-    # Refresh after potential closes
     positions = get_active_positions()
 
-    # ── Step 2: Circuit breaker ─────────────────────────────────────────────────
+    # Step 2: circuit breaker.
     if check_circuit_breaker(state, balance):
-        print(f"[autotrade] Circuit breaker — daily loss cap hit. Stopped for today.")
+        print("[autotrade] Circuit breaker - daily loss cap hit. Stopped for today.")
         save_state(state)
         return
 
-    # ── Step 3: Max position slots ──────────────────────────────────────────────
-    if len(positions) >= MAX_SINGLE_POSITION:
+    # Step 3: position slots.
+    if len(positions) >= MAX_POSITIONS:
         names = [to_binance_symbol(p["symbol"]) for p in positions]
-        print(f"[autotrade] {len(positions)}/{MAX_SINGLE_POSITION} slots filled "
-              f"({', '.join(names)}) — no new entry")
+        print(f"[autotrade] {len(positions)}/{MAX_POSITIONS} slots filled ({', '.join(names)}) - no new entry")
         save_state(state)
         return
 
-    # ── Step 4: Scan for entry ──────────────────────────────────────────────────
+    # Step 4: scan for entry.
+    held = [to_binance_symbol(p["symbol"]) for p in positions]
+    opened_today = state.get("opened_today", {}).get("symbols", [])
     candidates = []
     for coin in coins:
-        opp, skips = analyze_opportunity(coin, positions, balance, model)
+        opp, skips = analyze_opportunity(coin, held, opened_today, balance)
         if opp:
             candidates.append(opp)
         elif skips:
-            sys.stderr.write(f"[skip] {coin.get('symbol','')} — {', '.join(skips)}\n")
+            sys.stderr.write(f"[skip] {coin.get('symbol', '')} - {', '.join(skips)}\n")
 
     candidates.sort(key=lambda o: o["score"], reverse=True)
-
     if not candidates:
         print("[autotrade] No qualified candidates")
         save_state(state)
         return
 
     best = candidates[0]
-
-    # ── Step 5: Pre-trade validation ────────────────────────────────────────────
-    ok, reason = validate_trade(state, balance, best["notional_usd"])
+    ok, reason = validate_trade(state, balance, best["margin_usd"])
     if not ok:
         print(f"[autotrade] REJECT {best['symbol']}: {reason}")
         save_state(state)
         return
 
-    # ── Step 6: Execute ─────────────────────────────────────────────────────────
     print(
-        f"[autotrade] OPEN {best['symbol']} {best['direction'].upper()} "
-        f"[{model}:{best['conviction']}] "
-        f"notional=${best['notional_usd']:.0f} "
-        f"SL={best['stop_loss_pct']:.0%} | {best['reason']}"
+        f"[autotrade] OPEN {best['symbol']} LONG [{best['tier']}] "
+        f"notional=${best['notional_usd']:.0f} margin=${best['margin_usd']:.2f} "
+        f"lev={best['leverage']}x SL={best['stop_loss_pct']:.1%} "
+        f"TP={best['take_profit_pct']:.1%} | {best['reason']}"
     )
 
     try:
         result = open_position(
             best["symbol"],
-            best["direction"],
             best["notional_usd"],
+            best["leverage"],
             best["stop_loss_pct"],
+            best["take_profit_pct"],
         )
-        state["daily_trades"] += 1
-        if best["direction"] == "sell":
-            state["_agg_used"] = (model == "aggressive")
+        state["daily_trades"] = state.get("daily_trades", 0) + 1
+        opened_today.append(best["symbol"])
+        state["opened_today"]["symbols"] = opened_today
         state["trade_log"].append({
-            "action":      "open",
-            "symbol":      best["symbol"],
-            "direction":   best["direction"],
-            "conviction":  best["conviction"],
+            "action": "open",
+            "symbol": best["symbol"],
+            "tier": best["tier"],
+            "signal": best["signal"],
             "notional_usd": best["notional_usd"],
+            "margin_usd": best["margin_usd"],
+            "leverage": best["leverage"],
             "entry_price": result.get("entry_price"),
-            "stop_loss":   result.get("stop_loss"),
+            "stop_loss": result.get("stop_loss"),
             "take_profit": result.get("take_profit"),
-            "open_ts_ms":  result.get("open_ts_ms"),
-            "model":       model,
-            "phase":       phase,
-            "tech":        best.get("tech", {}),
-            "time":        datetime.now(timezone.utc).isoformat(),
+            "open_ts_ms": result.get("open_ts_ms"),
+            "model": model,
+            "phase": phase,
+            "reason": best["reason"],
+            "time": datetime.now(timezone.utc).isoformat(),
         })
     except RuntimeError as e:
-        # SL failed — entry was auto-closed, log as rejected
         print(f"[autotrade] ABORT {best['symbol']}: {e}")
         state["trade_log"].append({
-            "action": "abort", "symbol": best["symbol"],
-            "reason": str(e), "time": datetime.now(timezone.utc).isoformat(),
+            "action": "abort",
+            "symbol": best["symbol"],
+            "reason": str(e),
+            "time": datetime.now(timezone.utc).isoformat(),
         })
 
-    # ── Step 7: Summary ─────────────────────────────────────────────────────────
+    # Step 5: summary.
     positions = get_active_positions()
-    unreal    = sum(float(p.get("unrealizedPnl", 0) or 0) for p in positions)
+    unreal = sum(float(p.get("unrealizedPnl", 0) or 0) for p in positions)
     print(
         f"[autotrade] Done | Phase:{phase} Model:{model} | "
-        f"Bal=${balance:.2f} | Pos={len(positions)} | "
+        f"Bal=${balance:.2f} | Pos={len(positions)}/{MAX_POSITIONS} | "
         f"UnrealPnL=${unreal:.2f} (indicative only) | "
         f"DailyLoss=${state.get('daily_loss', 0):.2f} | "
-        f"Trades:{state['daily_trades']} | "
         f"LossStreak:{state.get('consecutive_losses', 0)}"
     )
     save_state(state)
