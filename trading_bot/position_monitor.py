@@ -1,82 +1,105 @@
 #!/usr/bin/env python3
-"""Real-time position monitor — checks every 10s, closes at SL/TP via market order."""
-import ccxt, json, os, sys, time
+"""Real-time position monitor — checks every 10s.
 
-API_KEY = "REMOVED_ROTATE_KEY"
-API_SECRET = "REMOVED_ROTATE_SECRET"
+Exit management:
+- Hard SL fallback: close if price falls 10% against the position.
+- TP1: at +10% take 50% and move the remaining stop to breakeven.
 
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor_state.json")
+State now lives in autotrade's shared state.json (monitor_positions) so
+monitor-triggered PnL feeds daily_loss and live metrics.
+"""
+import time
 
-def load():
-    if os.path.exists(STATE_FILE):
-        return json.load(open(STATE_FILE))
-    return {}
+import autotrade as a
 
-def save(s):
-    json.dump(s, open(STATE_FILE, "w"), indent=2, default=str)
 
-ex = ccxt.binance({
-    'apiKey': API_KEY, 'secret': API_SECRET,
-    'options': {'defaultType': 'future'}, 'enableRateLimit': True,
-})
-ex.load_markets()
+TP1_PCT = 0.10
+PARTIAL_TP_FRACTION = 0.50
+HARD_SL_PCT = -0.10
 
-state = load()
-print(f"[monitor] Started, watching {len(state)} known positions")
 
-while True:
-    try:
-        ps = ex.fetch_positions()
-        for p in ps:
-            contracts = abs(float(p.get('contracts', 0)))
-            if contracts == 0:
-                # Position closed — remove from state
-                sym = p['symbol']
-                if sym in state:
-                    del state[sym]
-                    save(state)
-                continue
+def est_pnl_usd(price, entry, contracts, side):
+    if side == "short":
+        return (entry - price) * contracts
+    return (price - entry) * contracts
 
-            sym = p['symbol']
-            entry = float(p.get('entryPrice', 0))
-            pnl = float(p.get('unrealizedPnl', 0))
 
-            # First time seeing this position — record entry
-            if sym not in state:
-                state[sym] = {'entry': entry, 'notified': False}
-                save(state)
-                continue
+def main():
+    print("[monitor] Started", flush=True)
+    last_alert = 0.0
 
-            if entry <= 0:
-                continue
+    while True:
+        try:
+            state = a.monitor_load_state()
+            monitor = state.setdefault("monitor_positions", {})
+            ex = a.get_exchange()
+            positions = ex.fetch_positions()
+            active = set()
 
-            t = ex.fetch_ticker(sym)
-            price = float(t['last'])
-            pct = (price - entry) / entry
-            if p['side'] == 'short':
-                pct = -pct
+            for p in positions:
+                contracts = abs(float(p.get("contracts", 0) or 0))
+                sym = p.get("symbol")
+                if contracts <= 0 or not sym:
+                    continue
+                active.add(sym)
 
-            # Check TP (+15%) or SL (-10%)
-            if pct >= 0.15:
-                print(f"[monitor] TP TRIGGERED {sym}: +{pct:.1%} — closing")
-                ex.create_order(sym, 'market', 'sell', contracts,
-                              None, {'reduceOnly': True})
-                del state[sym]
-                save(state)
-            elif pct <= -0.10 and not state[sym].get('notified'):
-                print(f"[monitor] SL TRIGGERED {sym}: {pct:.1%} — closing")
-                ex.create_order(sym, 'market', 'sell', contracts,
-                              None, {'reduceOnly': True})
-                del state[sym]
-                save(state)
-            elif pct <= -0.07 and not state[sym].get('notified'):
-                state[sym]['notified'] = True
-                save(state)
-                print(f"[monitor] WARNING {sym}: {pct:.1%} — approaching -10% SL")
+                side = str(p.get("side", "")).lower()
+                entry = float(p.get("entryPrice", 0) or 0)
+                if entry <= 0:
+                    continue
 
-        time.sleep(10)
-    except KeyboardInterrupt:
-        break
-    except Exception as e:
-        print(f"[monitor] Error: {e}")
-        time.sleep(10)
+                st = monitor.setdefault(sym, {"entry": entry, "partial_tp": False})
+                st["entry"] = entry
+                st.setdefault("partial_tp", False)
+
+                ticker = ex.fetch_ticker(sym)
+                price = float(ticker.get("last", 0) or 0)
+                if price <= 0:
+                    continue
+
+                pct = ((price - entry) / entry if side == "long"
+                       else (entry - price) / entry)
+
+                # Hard stop-loss fallback.
+                if pct <= HARD_SL_PCT:
+                    print(f"[monitor] HARD SL {sym}: {pct:.1%} — closing", flush=True)
+                    pnl = est_pnl_usd(price, entry, contracts, side)
+                    a.close_position(sym)
+                    a.record_close(sym, side, pnl, "monitor_hard_sl",
+                                   state=state, ex=ex)
+                    monitor.pop(sym, None)
+                    a.monitor_save_state(state)
+                    continue
+
+                # TP1: take half and move the remaining stop to breakeven.
+                if pct >= TP1_PCT and not st["partial_tp"]:
+                    print(f"[monitor] TP1 {sym}: +{pct:.1%} — close half, move SL to breakeven", flush=True)
+                    ret_side = a.close_partial_position(sym, PARTIAL_TP_FRACTION)
+                    if ret_side:
+                        qty = max(contracts * PARTIAL_TP_FRACTION, 1)
+                        pnl = est_pnl_usd(price, entry, qty, side)
+                        a.record_partial_tp(sym, pnl, state=state, ex=ex)
+                        a.move_sl_to_breakeven(sym, ret_side)
+                    st["partial_tp"] = True
+                    a.monitor_save_state(state)
+                    continue
+
+            # Clean up state for positions that have closed.
+            for sym in list(monitor):
+                if sym not in active:
+                    monitor.pop(sym, None)
+            a.monitor_save_state(state)
+
+            time.sleep(10)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            print(f"[monitor] Error: {e}", flush=True)
+            if time.time() - last_alert > 300:
+                a.send_error_alert("[autotrade] position_monitor 异常", str(e))
+                last_alert = time.time()
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,13 @@
+# Load .env for API keys
+import os as _os
+_env_file = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+if _os.path.exists(_env_file):
+    for _line in open(_env_file).read().splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            _os.environ.setdefault(_k.strip(), _v.strip())
+
 """Standalone scanner — outputs only JSON to stdout (Rich console goes to stderr)."""
 import json, os, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -35,10 +45,17 @@ try:
             except:
                 pass
 
-    # Calculate scores and metrics
+    # Calculate scores and metrics using shared scoring module
+    from scoring import calculate_score, get_oi_deltas
+
     now_ms = int(time.time() * 1000)
     max_vol = max((c.volume_24h for c in coins if c.volume_24h > 0), default=1)
-    max_score = 0
+
+    # Get OI changes from history (new metric)
+    symbols_list = [c.symbol for c in coins]
+    oi_deltas = get_oi_deltas(symbols_list)
+    if oi_deltas:
+        _sys.stderr.write(f"  OI delta data: {len(oi_deltas)} symbols\n")
 
     result = []
     for c in coins:
@@ -55,15 +72,19 @@ try:
         # Long/Short ratio
         ls_ratio = ls_results.get(c.symbol, 0)
 
-        # Composite score — balanced 0-100 scale
-        funding_score = min(abs(c.funding_rate) * 120, 1.0)  # 0.83% → 1.0
-        oi_score = min(c.oi_mc_ratio / 3, 1.0)  # 300% → 1.0
-        vol_score = min(c.volume_24h / max_vol * 8, 0.5)  # 6.25% of max → 0.5
-        ls_score = 0.0
-        if ls_ratio > 0:
-            # Very one-sided positioning, capped
-            ls_score = min(abs(ls_ratio - 1) * 0.15, 0.3)  # ratio 3.0 → 0.3 capped
-        score = round((funding_score * 0.45 + oi_score * 0.25 + vol_score * 0.15 + ls_score) * 100, 1)
+        # OI delta
+        oi_delta = oi_deltas.get(c.symbol, 0.0)
+
+        # Composite score using shared module
+        score = calculate_score(
+            funding_rate=c.funding_rate,
+            oi_mc_ratio=c.oi_mc_ratio,
+            ls_ratio=ls_ratio,
+            countdown_sec=countdown_sec,
+            volume_24h=c.volume_24h,
+            max_volume=max_vol,
+            oi_delta=oi_delta,
+        )
 
         result.append({
             "symbol": c.symbol, "mark_price": c.mark_price,
@@ -80,10 +101,38 @@ try:
             "apr": round(apr, 1),
             "ls_ratio": round(ls_ratio, 2) if ls_ratio > 0 else None,
             "score": score,
+            "oi_delta": oi_delta if oi_delta else None,
         })
 
     # Sort by score descending
     result.sort(key=lambda x: x["score"], reverse=True)
-    sys.stdout.write(json.dumps(result) + "\n")
+    json_output = json.dumps(result)
+    print(json_output)
+
+    # Save to SQLite history
+    try:
+        import history
+        history.save_scan(result)
+    except Exception as e:
+        _sys.stderr.write(f"  history save failed (non-fatal): {e}\n")
+
+    # Trigger alerts if configured
+    try:
+        import alerts
+        alerted = alerts.check_and_alert(result)
+        if alerted:
+            _sys.stderr.write(f"  alerts sent for: {', '.join(alerted)}\n")
+    except Exception as e:
+        _sys.stderr.write(f"  alerts failed (non-fatal): {e}\n")
 except Exception as e:
-    sys.stdout.write(json.dumps({"error": str(e)}) + "\n")
+    _sys.stderr.write(f"scan_worker error: {e}\n")
+    # Try to save last known good data from history as fallback
+    try:
+        import history
+        data = history.get_latest_snapshot()
+        if data:
+            print(json.dumps(data))
+        else:
+            print(json.dumps({"error": str(e)}))
+    except:
+        print(json.dumps({"error": str(e)}))

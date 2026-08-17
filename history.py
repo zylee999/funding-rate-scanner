@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+Historical funding rate tracker using SQLite.
+Every scan appends a snapshot so you can chart rate evolution,
+spot regime changes, and backtest strategies.
+"""
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+WORKDIR = Path(__file__).parent
+DB_PATH = WORKDIR / "funding_history.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scanned_at TEXT NOT NULL,
+    total_pairs INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    scan_id INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    funding_rate REAL,
+    funding_rate_pct REAL,
+    mark_price REAL,
+    open_interest_usd REAL,
+    oi_mc_ratio REAL,
+    volume_24h REAL,
+    price_change_pct REAL,
+    ls_ratio REAL,
+    market_cap REAL,
+    score REAL,
+    countdown_sec INTEGER,
+    apr REAL,
+    mc_source TEXT,
+    FOREIGN KEY (scan_id) REFERENCES scans(id),
+    UNIQUE(scan_id, symbol)
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_symbol ON snapshots(symbol);
+CREATE INDEX IF NOT EXISTS idx_snapshots_scan ON snapshots(scan_id);
+CREATE INDEX IF NOT EXISTS idx_scans_at ON scans(scanned_at);
+"""
+
+
+def init_db():
+    """Create tables if they don't exist."""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def save_scan(data: list[dict]) -> int:
+    """Save a batch of scan results. Returns the scan_id."""
+    conn = init_db()
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute("INSERT INTO scans (scanned_at, total_pairs) VALUES (?, ?)",
+                       (now, len(data)))
+    scan_id = cur.lastrowid
+
+    rows = []
+    for coin in data:
+        rows.append((
+            scan_id,
+            coin.get("symbol", ""),
+            coin.get("funding_rate"),
+            coin.get("funding_rate_pct"),
+            coin.get("mark_price"),
+            coin.get("open_interest_usd"),
+            coin.get("oi_mc_ratio"),
+            coin.get("volume_24h"),
+            coin.get("price_change_pct"),
+            coin.get("ls_ratio"),
+            coin.get("market_cap"),
+            coin.get("score"),
+            coin.get("countdown_sec"),
+            coin.get("apr"),
+            coin.get("mc_source", ""),
+        ))
+
+    conn.executemany("""
+        INSERT OR REPLACE INTO snapshots
+        (scan_id, symbol, funding_rate, funding_rate_pct, mark_price,
+         open_interest_usd, oi_mc_ratio, volume_24h, price_change_pct,
+         ls_ratio, market_cap, score, countdown_sec, apr, mc_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, rows)
+    conn.commit()
+    conn.close()
+    return scan_id
+
+
+def get_symbol_history(symbol: str, limit: int = 100) -> list[dict]:
+    """Get funding rate history for a specific symbol."""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("""
+        SELECT s.scanned_at, sn.funding_rate, sn.funding_rate_pct,
+               sn.oi_mc_ratio, sn.score, sn.mark_price, sn.ls_ratio, sn.apr
+        FROM snapshots sn
+        JOIN scans s ON sn.scan_id = s.id
+        WHERE sn.symbol = ?
+        ORDER BY s.scanned_at DESC
+        LIMIT ?
+    """, (symbol, limit)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_latest_snapshot() -> list[dict]:
+    """Get the most recent scan results (for the dashboard)."""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    latest = conn.execute(
+        "SELECT id FROM scans ORDER BY scanned_at DESC LIMIT 1"
+    ).fetchone()
+    if not latest:
+        conn.close()
+        return []
+    rows = conn.execute("""
+        SELECT * FROM snapshots WHERE scan_id = ?
+        ORDER BY score DESC
+    """, (latest["id"],)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_extreme_events(min_abs_rate: float = 0.005, min_oi_mc: float = 1.0, limit: int = 50) -> list[dict]:
+    """Find historical extreme funding events."""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("""
+        SELECT s.scanned_at, sn.symbol, sn.funding_rate, sn.oi_mc_ratio, sn.score
+        FROM snapshots sn
+        JOIN scans s ON sn.scan_id = s.id
+        WHERE ABS(sn.funding_rate) >= ? AND sn.oi_mc_ratio >= ?
+        ORDER BY s.scanned_at DESC
+        LIMIT ?
+    """, (min_abs_rate, min_oi_mc, limit)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def cleanup_old_data(days: int = 30):
+    """Delete scans older than N days to keep DB size manageable."""
+    conn = sqlite3.connect(str(DB_PATH))
+    cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+    old_ids = conn.execute(
+        "SELECT id FROM scans WHERE scanned_at < datetime(?, 'unixepoch')",
+        (cutoff,)
+    ).fetchall()
+    if old_ids:
+        for (sid,) in old_ids:
+            conn.execute("DELETE FROM snapshots WHERE scan_id = ?", (sid,))
+        conn.execute("DELETE FROM scans WHERE id IN (SELECT id FROM scans WHERE scanned_at < datetime(?, 'unixepoch'))", (cutoff,))
+    conn.commit()
+    conn.close()
+
+
+def get_oi_changes(symbols: list[str] = None) -> dict[str, float]:
+    """Get OI change between the last two scans for each symbol.
+    Returns {symbol: oi_change_pct} where positive = OI increasing.
+    """
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+
+    # Get latest two scan IDs
+    scans = conn.execute(
+        "SELECT id FROM scans ORDER BY scanned_at DESC LIMIT 2"
+    ).fetchall()
+
+    if len(scans) < 2:
+        conn.close()
+        return {}
+
+    scan_new, scan_old = scans[0]["id"], scans[1]["id"]
+
+    query = """
+        SELECT s1.symbol, s1.open_interest_usd AS oi_new, s2.open_interest_usd AS oi_old
+        FROM snapshots s1
+        LEFT JOIN snapshots s2 ON s1.symbol = s2.symbol AND s2.scan_id = ?
+        WHERE s1.scan_id = ?
+    """
+    params = [scan_old, scan_new]
+    if symbols:
+        placeholders = ",".join("?" * len(symbols))
+        query += f" AND s1.symbol IN ({placeholders})"
+        params = [scan_old, scan_new] + symbols
+
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+
+    result = {}
+    for r in rows:
+        if r["oi_old"] and r["oi_old"] > 0 and r["oi_new"]:
+            delta = (r["oi_new"] - r["oi_old"]) / r["oi_old"]
+            result[r["symbol"]] = round(delta, 4)
+        else:
+            result[r["symbol"]] = 0.0
+
+    return result
+
+
+def get_oi_delta(symbol: str) -> float:
+    """Get OI change for a single symbol between last two scans."""
+    changes = get_oi_changes([symbol])
+    return changes.get(symbol, 0.0)
+
+
+def get_stats():
+    """Return summary stats for the dashboard."""
+    conn = sqlite3.connect(str(DB_PATH))
+    scan_count = conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
+    first_scan = conn.execute("SELECT MIN(scanned_at) FROM scans").fetchone()[0]
+    last_scan = conn.execute("SELECT MAX(scanned_at) FROM scans").fetchone()[0]
+    conn.close()
+    return {
+        "total_scans": scan_count,
+        "first_scan": first_scan,
+        "last_scan": last_scan,
+    }
+
+
+# ── CLI ────────────────────────────────────────────────────
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 2:
+        print("Usage: python history.py [save|latest|symbol SYM|extreme|cleanup|stats]")
+        print("  save     — save latest scan_result.json to DB")
+        print("  latest   — show latest scan from DB")
+        print("  symbol X — show history for symbol X")
+        print("  extreme  — show extreme events")
+        print("  cleanup  — remove data older than 30 days")
+        print("  stats    — show DB summary")
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+
+    if cmd == "save":
+        data_file = WORKDIR / "scan_result.json"
+        if data_file.exists():
+            data = json.loads(data_file.read_text())
+            if isinstance(data, dict) and "data" in data:
+                data = data["data"]
+            sid = save_scan(data)
+            print(f"Saved scan #{sid} with {len(data)} pairs")
+        else:
+            print("scan_result.json not found — run scan first")
+
+    elif cmd == "latest":
+        rows = get_latest_snapshot()
+        for r in rows[:20]:
+            print(f"{r['symbol']:>12s}  score={r['score']:5.1f}  "
+                  f"fund={(r['funding_rate_pct'] or 0):+.4f}%  "
+                  f"OI/MC={(r['oi_mc_ratio'] or 0)*100:.1f}%")
+
+    elif cmd == "symbol":
+        sym = sys.argv[2] if len(sys.argv) > 2 else "BTCUSDT"
+        rows = get_symbol_history(sym, 20)
+        for r in reversed(rows):
+            print(f"{r['scanned_at'][:19]}  "
+                  f"fund={(r['funding_rate_pct'] or 0):+.4f}%  "
+                  f"score={r['score']:.0f}  "
+                  f"oi_mc={(r['oi_mc_ratio'] or 0)*100:.1f}%")
+
+    elif cmd == "extreme":
+        rows = get_extreme_events()
+        for r in rows:
+            print(f"{r['scanned_at'][:19]}  {r['symbol']:>12s}  "
+                  f"fund={(r['funding_rate'] or 0):+.4f}  "
+                  f"OI/MC={(r['oi_mc_ratio'] or 0)*100:.1f}%  "
+                  f"score={r['score']:.0f}")
+
+    elif cmd == "cleanup":
+        cleanup_old_data()
+        print("Cleaned up data older than 30 days")
+
+    elif cmd == "stats":
+        s = get_stats()
+        print(f"Scans: {s['total_scans']}")
+        print(f"First: {s['first_scan']}")
+        print(f"Last:  {s['last_scan']}")

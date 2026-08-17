@@ -18,25 +18,25 @@ def fmt_mc(v):
     return f'${v/1e3:.1f}K'
 
 def get_scanner_data():
-    try:
-        r = requests.get(URL, timeout=10)
-        return r.json()["data"]
-    except Exception:
-        import os as _os, json as _json
-        cache = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_result.json")
+    return requests.get(URL, timeout=10).json()['data']
+
+def _get_json(url, retries=2):
+    for attempt in range(retries):
         try:
-            with open(cache) as f:
-                return _json.load(f)
+            r = requests.get(url, timeout=8)
+            if r.status_code == 200:
+                return r.json()
         except Exception:
-            return []
+            pass
+        if attempt < retries - 1:
+            time.sleep(1)
+    raise RuntimeError(f"Binance API request failed: {url}")
+
 def get_klines(symbol):
-    r4 = requests.get(f"{KLINES_4H}&symbol={symbol}", timeout=10)
-    r1 = requests.get(f"{KLINES_1H}&symbol={symbol}", timeout=10)
-    return r4.json(), r1.json()
+    return _get_json(f"{KLINES_4H}&symbol={symbol}"), _get_json(f"{KLINES_1H}&symbol={symbol}")
 
 def get_ticker(symbol):
-    r = requests.get(f"{TICKER}?symbol={symbol}", timeout=10)
-    return r.json()
+    return _get_json(f"{TICKER}?symbol={symbol}")
 
 def analyze_chart(symbol, c):
     """Deep chart analysis → directional bias, entry, stop, target."""
@@ -184,43 +184,61 @@ def analyze_chart(symbol, c):
     }
 
 
+def fallback_plan(c):
+    """Minimal plan from scanner snapshot when live chart data is unavailable."""
+    price = float(c.get('mark_price') or 0)
+    funding = c.get('funding_rate') or 0
+    ls = c.get('ls_ratio') or 1.0
+    chg = c.get('price_change_pct') or 0
+    reasoning = ["Binance 实时K线暂时不可用，以下按扫描器快照给出参考计划"]
+
+    if price <= 0:
+        direction, entry, stop, target = "观望", "等待K线恢复", "—", "—"
+        reasoning.append("无有效标记价格，暂不给出具体入场/止损")
+    elif abs(chg) > 30:
+        direction, entry, stop, target = "观望", "等待回踩或突破确认", "—", "—"
+        reasoning.append(f"24h 波动 {chg:+.1f}%，避免追高/追空")
+    elif funding < -0.005:
+        direction, entry, stop, target = "做多", f"${price:.6f}", f"${price*0.97:.6f}", f"${price*1.08:.6f}"
+        reasoning.append(f"负费率 {funding*100:.2f}%，做多可吃资金费")
+    elif ls > 3:
+        direction, entry, stop, target = "做多", f"${price:.6f}", f"${price*0.97:.6f}", f"${price*1.08:.6f}"
+        reasoning.append(f"L/S={ls:.1f}，多头拥挤，短周期偏多")
+    elif ls < 0.7:
+        direction, entry, stop, target = "做空", f"${price:.6f}", f"${price*1.03:.6f}", f"${price*0.92:.6f}"
+        reasoning.append(f"L/S={ls:.2f}，空头拥挤，偏空")
+    else:
+        direction, entry, stop, target = "观望", "等待突破确认", "—", "—"
+        reasoning.append("方向暂不明确，等K线恢复后补充确认")
+
+    return {
+        'price': price, 'direction': direction, 'entry': entry,
+        'stop': stop, 'target': target, 'reasoning': reasoning
+    }
+
+
 def refresh_scanner():
     """Run a fresh scan if data is older than 30 min."""
     import subprocess, os as _os
     worker = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_worker.py")
     cache = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scan_result.json")
+    # Skip if cache is fresh (< 30 min)
     try:
         if _os.path.exists(cache):
             age = time.time() - _os.path.getmtime(cache)
             if age < 1800:
-                # Verify file is valid
-                try:
-                    with open(cache) as f:
-                        json.load(f)
-                    return True
-                except:
-                    pass
+                return True
     except:
         pass
     try:
         result = subprocess.run([sys.executable, worker],
             capture_output=True, text=True, timeout=180,
             cwd=_os.path.dirname(_os.path.abspath(__file__)))
-        # Try to parse just the JSON portion (last line or entire stdout)
-        stdout = result.stdout.strip()
-        if stdout:
-            # Find the last valid JSON object/array
-            for line in reversed(stdout.split('\n')):
-                line = line.strip()
-                if line and (line[0] == '[' or line[0] == '{'):
-                    try:
-                        data = json.loads(line)
-                        if isinstance(data, list):
-                            with open(cache, "w") as f:
-                                json.dump(data, f)
-                            return True
-                    except:
-                        pass
+        data = json.loads(result.stdout)
+        if isinstance(data, list):
+            with open(cache, "w") as f:
+                json.dump(data, f)
+            return True
     except Exception as e:
         sys.stderr.write(f"Scan refresh error: {e}\n")
     return False
@@ -254,7 +272,7 @@ def format_report():
             break
         ch = analyze_chart(c['symbol'], c)
         if ch is None:
-            continue
+            ch = fallback_plan(c)
         analyzed += 1
         idx = analyzed - 1
 

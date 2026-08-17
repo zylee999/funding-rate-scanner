@@ -1,5 +1,11 @@
 # Cache / runtime
+.env
 scan_result.json
+funding_history.db
+alert_state.json
+trading_bot/state.json
+trading_bot/monitor_state.json
+trading_bot/state.json.lock
 *.pyc
 __pycache__/
 nohup.out

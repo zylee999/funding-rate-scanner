@@ -1,0 +1,19 @@
+version: "3.8"
+
+services:
+  scanner:
+    build: .
+    container_name: funding-scanner
+    ports:
+      - "8080:8080"
+    volumes:
+      # Persist scan results and history between restarts
+      - scanner_data:/app/data
+    environment:
+      - TZ=Asia/Shanghai
+    env_file:
+      - .env
+    restart: unless-stopped
+
+volumes:
+  scanner_data:
