@@ -33,7 +33,7 @@ def main():
             state = a.monitor_load_state()
             monitor = state.setdefault("monitor_positions", {})
             ex = a.get_exchange()
-            positions = ex.fetch_positions()
+            positions = a.retry_call(ex.fetch_positions)
             active = set()
 
             for p in positions:
@@ -52,7 +52,7 @@ def main():
                 st["entry"] = entry
                 st.setdefault("partial_tp", False)
 
-                ticker = ex.fetch_ticker(sym)
+                ticker = a.retry_call(ex.fetch_ticker, sym)
                 price = float(ticker.get("last", 0) or 0)
                 if price <= 0:
                     continue
@@ -95,7 +95,7 @@ def main():
             break
         except Exception as e:
             print(f"[monitor] Error: {e}", flush=True)
-            if time.time() - last_alert > 300:
+            if time.time() - last_alert > 3600:
                 a.send_error_alert("[autotrade] position_monitor 异常", str(e))
                 last_alert = time.time()
             time.sleep(10)

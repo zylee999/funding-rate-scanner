@@ -10,7 +10,7 @@ Risk is capped at 0.5% of balance per trade; conviction only adjusts leverage.
 SHORT ONLY IN C — market_state C + positive funding extreme.
 """
 
-import hashlib, hmac, json, math, os, subprocess, sys, time
+import hashlib, hmac, json, math, os, re, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import urlencode
 from datetime import datetime, timezone
@@ -105,6 +105,7 @@ def get_exchange():
             'apiKey': API_KEY, 'secret': API_SECRET,
             'options': {'defaultType': 'future'},
             'enableRateLimit': True,
+            'timeout': 20000,
         })
         _exchange.load_markets()
     return _exchange
@@ -129,13 +130,17 @@ def retry_call(fn, *args, retries=RETRY_ATTEMPTS, base_delay=RETRY_BASE_DELAY, *
             time.sleep(base_delay * (2 ** attempt))
     raise last_exc
 
+def _sanitize_error(text):
+    """Redact one-time HMAC signatures from error messages before emailing."""
+    return re.sub(r"signature=[0-9a-f]{16,}", "signature=<redacted>", str(text))
+
 def send_error_alert(subject, message):
     """Best-effort error-only email alert via the project's qqmail sender."""
     try:
         if not os.path.exists(QQMAIL_SENDER):
             return
         subprocess.run(
-            [sys.executable, QQMAIL_SENDER, subject, message],
+            [sys.executable, QQMAIL_SENDER, _sanitize_error(subject), _sanitize_error(message)],
             timeout=20, capture_output=True, check=False
         )
     except Exception:

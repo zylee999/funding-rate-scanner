@@ -26,3 +26,13 @@
 - `.env`、`state.json`、`monitor_state.json`、`funding_history.db`、`alert_state.json` 均为本地/运行时文件，不入库。
 - `position_monitor` 重启后生效；autotrade 由每小时调度自动加载新代码。
 - 验证：`py_compile` 通过，18 项 mock 单元测试全部通过。
+
+## 2026-08-18 修复：monitor 异常邮件骚扰
+
+- 根因：`position_monitor` 直接调用 `fetch_positions()` / `fetch_ticker()`，网络抖动/超时未走重试，异常后 5 分钟限流发邮件，间歇性网络问题导致每小时都收到告警。
+- 修复：
+  - monitor 的 `fetch_positions()` / `fetch_ticker()` 改走 `retry_call()` 指数退避重试（3 次）。
+  - ccxt 超时从 10s 提到 20s（`'timeout': 20000`）。
+  - monitor 错误告警限流从 300s 放宽到 3600s。
+  - 邮件内容对 `signature=...` 做脱敏，不再出现一次性 HMAC 签名。
+- 验证：`py_compile` 通过，19 项 mock 单元测试全部通过；重启后 20 秒观察无新错误。
