@@ -199,7 +199,7 @@ def get_oi_changes(symbols: list[str] = None, lookback_minutes: int = 60) -> dic
     # Find a scan at least lookback_minutes before the latest scan
     # Use julianday for correct timestamp comparison (avoids 'T' vs ' ' lexicographic bug)
     older = conn.execute(
-        "SELECT id FROM scans WHERE julianday(scanned_at) <= julianday(?, ?) ORDER BY julianday(scanned_at) DESC LIMIT 1",
+        "SELECT id, scanned_at FROM scans WHERE julianday(scanned_at) <= julianday(?, ?) ORDER BY julianday(scanned_at) DESC LIMIT 1",
         (latest["scanned_at"], f"-{lookback_minutes} minutes")
     ).fetchone()
 
@@ -273,12 +273,14 @@ def get_symbol_series(symbol: str, field: str = "open_interest_usd", limit: int 
         FROM snapshots sn
         JOIN scans s ON sn.scan_id = s.id
         WHERE sn.symbol = ?
-        ORDER BY s.scanned_at ASC
+        ORDER BY s.scanned_at DESC
         LIMIT ?
         """,
         (symbol, limit)
     ).fetchall()
     conn.close()
+    # Fetch newest first, then reverse to the documented oldest→newest order.
+    rows = rows[::-1]
     values = []
     for (v,) in rows:
         if v is not None:

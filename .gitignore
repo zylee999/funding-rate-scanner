@@ -23,6 +23,8 @@ web_server.py
 # Runtime data
 funding_history.db
 alert_state.json
+.announcements_cache.json
+mc_cache.json
 trading_bot/state.json
 trading_bot/.env
 daytrade_state.db

@@ -34,39 +34,32 @@ class AsyncRateLimiter:
             weight: API weight cost of this request.
                     Common values: ticker=2, OI=1, exchangeInfo=10, order=1
         """
-        async with self._lock:
-            now = time.time()
+        while True:
+            async with self._lock:
+                now = time.time()
 
-            # Remove entries older than 60 seconds
-            while self._history and self._history[0][0] < now - 60:
-                _, released = self._history.popleft()
-                self.current_used = max(0, self.current_used - released)
+                # Remove entries older than 60 seconds
+                while self._history and self._history[0][0] < now - 60:
+                    _, released = self._history.popleft()
+                    self.current_used = max(0, self.current_used - released)
 
-            # If this request would exceed safety limit, wait
-            if self.current_used + weight > self.safety_limit:
-                # Calculate how long until the oldest entry expires
+                if self.current_used + weight <= self.safety_limit:
+                    self._history.append((now, weight))
+                    self.current_used += weight
+                    return
+
+                # Calculate how long until the oldest entry expires.
                 if self._history:
                     wait_time = 60 - (now - self._history[0][0]) + 0.1
                     wait_time = max(0.1, wait_time)
                 else:
                     wait_time = 1.0
 
-                logger.warning(
-                    f"Rate limit: {self.current_used}/{self.safety_limit} used, "
-                    f"need {weight}, waiting {wait_time:.1f}s"
-                )
-
-                # Release lock during wait so other tasks can proceed
-                self._lock.release()
-                await asyncio.sleep(wait_time)
-                await self._lock.acquire()
-
-                # Re-check after waiting
-                return await self.acquire(weight)
-
-            # Reserve weight
-            self._history.append((now, weight))
-            self.current_used += weight
+            logger.warning(
+                f"Rate limit: {self.current_used}/{self.safety_limit} used, "
+                f"need {weight}, waiting {wait_time:.1f}s"
+            )
+            await asyncio.sleep(wait_time)
 
     async def update_from_header(self, headers: dict):
         """Sync local counter with Binance's X-MBX-USED-WEIGHT-1M header."""
