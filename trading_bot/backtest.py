@@ -222,24 +222,6 @@ def main():
             pct = raw_pct if pos["side"] == "buy" else -raw_pct
             reason = None
             exit_price = None
-            pos["peak_pct"] = max(pos.get("peak_pct", 0), pct)
-            if pct >= autotrade.TP1_PCT and not pos.get("partial_done"):
-                partial_notional = pos["notional"] * autotrade.PARTIAL_TP_FRACTION
-                pnl = partial_notional * (
-                    (mark / pos["entry"] - 1) if pos["side"] == "buy"
-                    else (1 - mark / pos["entry"])
-                )
-                balance += pnl - partial_notional * FEES
-                realized.append({
-                    "symbol": pos["symbol"], "side": pos["side"],
-                    "entry": pos["entry"], "exit": mark,
-                    "pnl": pnl, "reason": "TP1",
-                    "time": datetime.fromtimestamp(current_ts, timezone.utc).isoformat(),
-                })
-                pos["notional"] -= partial_notional
-                pos["partial_done"] = True
-                kept.append(pos)
-                continue
             if pct >= pos["tp_pct"]:
                 reason = "TP"
                 base_exit = pos["entry"] * (1 + pos["tp_pct"]) if pos["side"] == "buy" else pos["entry"] * (1 - pos["tp_pct"])
@@ -250,9 +232,6 @@ def main():
                 exit_price = base_exit * (1 + SLIPPAGE_PCT) if pos["side"] == "buy" else base_exit * (1 - SLIPPAGE_PCT)
             elif pct <= -0.30:
                 reason = "emergency"
-                exit_price = mark * (1 - SLIPPAGE_PCT) if pos["side"] == "buy" else mark * (1 + SLIPPAGE_PCT)
-            elif pos["peak_pct"] >= autotrade.TRAIL_ACTIVATE_PCT and pct <= pos["peak_pct"] * (1 - autotrade.TRAIL_DRAWDOWN_FROM_PEAK):
-                reason = "TRAIL"
                 exit_price = mark * (1 - SLIPPAGE_PCT) if pos["side"] == "buy" else mark * (1 + SLIPPAGE_PCT)
             if reason:
                 pnl = pos["notional"] * ((exit_price / pos["entry"] - 1) if pos["side"] == "buy" else (1 - exit_price / pos["entry"]))
@@ -297,7 +276,6 @@ def main():
                 "symbol": sym, "side": opp["direction"], "entry": entry,
                 "notional": notional, "sl_pct": opp["stop_loss_pct"],
                 "tp_pct": opp["take_profit_pct"], "opened_at": current_ts,
-                "peak_pct": 0.0, "partial_done": False,
             })
             daily_opens[day].add(sym)
 

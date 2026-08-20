@@ -3,7 +3,7 @@
 
 Exit management:
 - Hard SL fallback: close if price falls 10% against the position.
-- TP1: at +10% take 50% and move the remaining stop to breakeven.
+- Fixed TP/SL are handled by exchange algo orders; no trailing/partial TP here.
 
 State now lives in autotrade's shared state.json (monitor_positions) so
 monitor-triggered PnL feeds daily_loss and live metrics.
@@ -13,8 +13,6 @@ import time
 import autotrade as a
 
 
-TP1_PCT = 0.10
-PARTIAL_TP_FRACTION = 0.50
 HARD_SL_PCT = -0.10
 
 
@@ -48,9 +46,8 @@ def main():
                 if entry <= 0:
                     continue
 
-                st = monitor.setdefault(sym, {"entry": entry, "partial_tp": False})
+                st = monitor.setdefault(sym, {"entry": entry})
                 st["entry"] = entry
-                st.setdefault("partial_tp", False)
 
                 ticker = a.retry_call(ex.fetch_ticker, sym)
                 price = float(ticker.get("last", 0) or 0)
@@ -68,19 +65,6 @@ def main():
                     a.record_close(sym, side, pnl, "monitor_hard_sl",
                                    state=state, ex=ex)
                     monitor.pop(sym, None)
-                    a.monitor_save_state(state)
-                    continue
-
-                # TP1: take half and move the remaining stop to breakeven.
-                if pct >= TP1_PCT and not st["partial_tp"]:
-                    print(f"[monitor] TP1 {sym}: +{pct:.1%} — close half, move SL to breakeven", flush=True)
-                    ret_side = a.close_partial_position(sym, PARTIAL_TP_FRACTION)
-                    if ret_side:
-                        qty = max(contracts * PARTIAL_TP_FRACTION, 1)
-                        pnl = est_pnl_usd(price, entry, qty, side)
-                        a.record_partial_tp(sym, pnl, state=state, ex=ex)
-                        a.move_sl_to_breakeven(sym, ret_side)
-                    st["partial_tp"] = True
                     a.monitor_save_state(state)
                     continue
 

@@ -77,16 +77,14 @@ MAX_RAW_ATR_STOP = 0.25   # reject coins whose 2x ATR stop would exceed 25%
 MIN_VOLUME_24H = 1_000_000 # reject thin/illiquid markets
 MAX_TOTAL_NOTIONAL_MULT = 3    # total open notional cap: 3x balance
 MAX_SAME_DIRECTION_MULT = 2    # same-direction notional cap: 2x balance
-TRAIL_ACTIVATE_PCT = 0.10  # software trailing stop activates after +10%
-TRAIL_DRAWDOWN_FROM_PEAK = 0.50  # close when retraced half of peak profit
-TRAILING_CALLBACK_RATE = 5       # server-side trailing stop: % retrace from peak price
 SLIPPAGE_PCT = 0.001       # conservative 0.1% slippage for backtest fills
-TP1_PCT = 0.10             # partial profit-taking trigger
-PARTIAL_TP_FRACTION = 0.50 # close half at TP1
 TARGET_PORTFOLIO_RISK = 0.06  # combined stop-loss risk target as fraction of balance
 MIN_DEPTH_MULT = 0.25      # require 0.5% depth to cover at least 25% of nominal
 MAX_CORRELATION = 0.85     # reject candidate too correlated with an open position
 CORRELATION_WINDOW = 24    # hourly returns used for correlation
+EXIT_SCORE_DROP = 10.0     # close when scanner score drops this much from entry
+BLUE_CHIP_MIN_EXIT_SCORE = 35.0  # lower absolute floor for low-score blue-chip entries
+EXIT_ADVERSE_FUNDING_PCT = 0.01  # close when funding turns adverse beyond this
 # SHORT ONLY IN C: market_state C + positive funding extreme; A/B/D/N remain long-only or blocked.
 FEES_TAKER = 0.0005      # 0.05% taker fee
 FEES_MAKER = 0.0002      # 0.02% maker fee
@@ -162,26 +160,41 @@ def _state_unlock(lock_fd):
         finally:
             os.close(lock_fd)
 
+def _read_state_unlocked():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return None
+
+
+def _write_state_unlocked(s):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2, default=str)
+    os.replace(tmp, STATE_FILE)
+
+
 def load_state():
     lock_fd = _state_lock()
     try:
-        if os.path.exists(STATE_FILE):
-            with open(STATE_FILE) as f:
-                return json.load(f)
+        current = _read_state_unlocked()
+        if current is not None:
+            return current
         return {"phase": 1, "model": "defensive", "daily_start_balance": 0,
                 "daily_loss": 0, "daily_trades": 0, "last_reset": "",
                 "stopped": False, "consecutive_losses": 0, "trade_log": [],
-                "trailing": {}, "partial_tp": {}, "monitor_positions": {}}
+                "trailing": {}, "partial_tp": {}, "monitor_positions": {},
+                "score_exit_pending": {}}
     finally:
         _state_unlock(lock_fd)
 
 def save_state(s):
     lock_fd = _state_lock()
-    tmp = STATE_FILE + ".tmp"
     try:
-        with open(tmp, "w") as f:
-            json.dump(s, f, indent=2, default=str)
-        os.replace(tmp, STATE_FILE)
+        current = _read_state_unlocked()
+        if isinstance(current, dict) and "monitor_positions" in current:
+            s["monitor_positions"] = current["monitor_positions"]
+        _write_state_unlocked(s)
     finally:
         _state_unlock(lock_fd)
 
@@ -201,7 +214,15 @@ def monitor_load_state():
     return state
 
 def monitor_save_state(state):
-    save_state(state)
+    lock_fd = _state_lock()
+    try:
+        current = _read_state_unlocked()
+        if not isinstance(current, dict):
+            current = {}
+        current["monitor_positions"] = state.get("monitor_positions", {})
+        _write_state_unlocked(current)
+    finally:
+        _state_unlock(lock_fd)
 
 def get_total_equity(ex):
     """Total wallet equity incl. unrealized PnL; falls back to USDT total, then free."""
@@ -256,25 +277,7 @@ def record_close(symbol, side, realized_pnl, reason, state=None, ex=None):
     state["trade_log"].append({
         "action": "close", "symbol": symbol, "side": side,
         "reason": reason, "pnl": realized_pnl,
-        "time": datetime.now().isoformat()
-    })
-    save_state(state)
-    return state
-
-def record_partial_tp(symbol, realized_pnl, state=None, ex=None):
-    """Record TP1 partial close so compute_live_metrics counts the profit."""
-    if state is None:
-        state = load_state()
-    if ex is not None:
-        real, ok = fetch_realized_pnl_from_trades(ex, symbol)
-        if ok:
-            realized_pnl = real
-    if realized_pnl >= 0:
-        state["consecutive_losses"] = 0
-    state["trade_log"].append({
-        "action": "close", "symbol": symbol, "side": "partial_tp",
-        "reason": "partial_tp", "pnl": realized_pnl, "partial": True,
-        "time": datetime.now().isoformat()
+        "time": datetime.now(timezone.utc).isoformat()
     })
     save_state(state)
     return state
@@ -286,6 +289,7 @@ def reset_daily(s, balance, ex=None):
         s["daily_start_balance"] = equity
         s["daily_loss"] = 0; s["daily_trades"] = 0
         s["last_reset"] = today; s["stopped"] = False
+        s["score_exit_pending"] = {}
     if "daily_start_balance" not in s or s["daily_start_balance"] == 0:
         s["daily_start_balance"] = equity
 
@@ -728,30 +732,6 @@ def place_algo_order(symbol, side, order_type, trigger_price, position_side="BOT
     return _post_algo_order(build_params)
 
 
-def place_trailing_stop_order(symbol, side, callback_rate, activation_price=None,
-                              quantity=None, position_side="BOTH"):
-    """Place a server-side TRAILING_STOP_MARKET via Binance Algo Order API."""
-    def build_params():
-        ts = int(time.time() * 1000)
-        params = {
-            "algoType": "CONDITIONAL",
-            "symbol": symbol,
-            "side": side.upper(),
-            "positionSide": position_side.upper(),
-            "type": "TRAILING_STOP_MARKET",
-            "callbackRate": str(callback_rate),
-            "workingType": "CONTRACT_PRICE",
-            "reduceOnly": "true",
-            "clientAlgoId": f"at_{ts}_T",
-            "timestamp": ts,
-        }
-        if quantity is not None:
-            params["quantity"] = str(quantity)
-        if activation_price is not None:
-            params["activatePrice"] = str(float(activation_price))
-        return params
-    return _post_algo_order(build_params, attempts=2)
-
 def current_position_side(ex, sym):
     try:
         for p in ex.fetch_positions([sym]):
@@ -849,25 +829,35 @@ def open_position(symbol, side, nominal_usd, stop_loss_pct, leverage=10, take_pr
         )
         raise RuntimeError(f"STOP_LOSS FAILED for {symbol}, position closed for safety")
 
-    # Server-side trailing stop survives local machine/network outages.
-    trail_price = (exec_price * (1 + TRAIL_ACTIVATE_PCT) if side == "buy"
-                   else exec_price * (1 - TRAIL_ACTIVATE_PCT))
-    trail_price = float(ex.price_to_precision(sym, trail_price))
-    trail_algo = None
-    try:
-        trail_algo = place_trailing_stop_order(
-            api_sym, protect_side, TRAILING_CALLBACK_RATE, trail_price,
-            amount, pos_side)
-    except Exception as e:
-        sys.stderr.write(f"TRAILING_STOP failed for {symbol}: {e}\n")
-
     tp_algo = None
+    for attempt in (1, 2):
+        try:
+            tp_algo = place_algo_order(
+                api_sym, protect_side, "TAKE_PROFIT_MARKET", tp_price, pos_side)
+            break
+        except Exception as e:
+            sys.stderr.write(f"TP algo attempt {attempt} failed: {e}\n")
+            if is_close_position_conflict(e):
+                cancel_open_close_position_orders(
+                    api_sym, protect_side, ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"))
+            if attempt == 2:
+                existing = open_close_position_orders(
+                    api_sym, protect_side, ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"))
+                if existing:
+                    tp_algo = existing[-1]
+                    sys.stderr.write(
+                        f"Reusing existing closePosition TP algoId={tp_algo.get('algoId')}\n")
+                    break
+            time.sleep(2)
+    if tp_algo is None:
+        close_position(symbol)
+        raise RuntimeError(
+            f"TAKE_PROFIT FAILED for {symbol}, position closed for safety")
 
     return {"symbol": symbol, "side": side, "price": exec_price,
             "nominal_usd": cost, "stop_loss": sl_price, "take_profit": tp_price,
             "sl_algo_id": sl_algo.get("algoId") if sl_algo else None,
             "tp_algo_id": tp_algo.get("algoId") if tp_algo else None,
-            "trail_algo_id": trail_algo.get("algoId") if trail_algo else None,
             "time": datetime.now().isoformat()}
 
 def cancel_stale_algo_orders(symbol):
@@ -925,65 +915,77 @@ def close_position(symbol):
     cancel_stale_algo_orders(symbol)
     return True
 
-def close_partial_position(symbol, fraction=PARTIAL_TP_FRACTION):
-    """Close a fraction of an open position at market (for TP1)."""
-    ex = get_exchange()
-    ps = ex.fetch_positions([symbol])
-    for p in ps:
-        contracts = abs(float(p.get("contracts", 0)))
-        if contracts <= 0:
-            continue
-        side = "sell" if p["side"] == "long" else "buy"
-        qty = max(contracts * fraction, 1)
-        qty = float(ex.amount_to_precision(symbol, qty))
-        ex.create_order(symbol, "market", side, qty, None, {"reduceOnly": True})
-        return p["side"]
-    return None
-
-def move_sl_to_breakeven(symbol, side):
-    """Cancel the old stop and replace it at entry price."""
-    ex = get_exchange()
+def cancel_legacy_trailing_orders():
+    """Cancel TRAILING_STOP_MARKET leftovers from the old exit strategy."""
     try:
-        api_sym = ex.market(symbol)["id"]
-        # side is the position side ("long"/"short") here; the protect order is the opposite.
-        protect_side = "sell" if side in ("buy", "long") else "buy"
-        pos_side = current_position_side(ex, symbol)
-        cancel_open_close_position_orders(
-            api_sym, protect_side, ("STOP_MARKET", "STOP"))
-        ps = ex.fetch_positions([symbol])
-        entry = None
-        for p in ps:
-            if abs(float(p.get("contracts", 0))) > 0:
-                entry = float(p.get("entryPrice", 0))
-                break
-        if entry:
-            place_algo_order(api_sym, protect_side, "STOP_MARKET", entry, pos_side)
+        orders = list_open_algo_orders()
+        for order in orders or []:
+            if str(order.get("orderType", "")).upper() != "TRAILING_STOP_MARKET":
+                continue
+            algo_id = order.get("algoId")
+            cancel_algo_order(algo_id)
+            sys.stderr.write(f"Cancelled legacy TRAILING_STOP_MARKET algoId={algo_id}\n")
     except Exception as e:
-        sys.stderr.write(f"breakeven stop failed for {symbol}: {e}\n")
+        sys.stderr.write(f"legacy trailing cleanup failed: {e}\n")
+
+
+def ensure_fixed_take_profit_orders(positions, state):
+    """Add fixed TP orders to remaining positions that only have legacy trailing."""
+    ex = get_exchange()
+    open_log = {
+        _base_symbol(e.get("symbol")): e
+        for e in state.get("trade_log", [])
+        if e.get("action") == "open"
+    }
+    for p in positions:
+        try:
+            sym = p.get("symbol")
+            side = str(p.get("side", "")).lower()
+            api_sym = ex.market(sym)["id"]
+            protect_side = "sell" if side == "long" else "buy"
+            existing = open_close_position_orders(
+                api_sym, protect_side, ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"))
+            if existing:
+                continue
+            entry = float(p.get("entryPrice", 0) or 0)
+            if entry <= 0:
+                continue
+            tp_pct = (open_log.get(_base_symbol(sym)) or {}).get("take_profit_pct", 0.15)
+            tp_price = entry * (1 + tp_pct) if side == "long" else entry * (1 - tp_pct)
+            tp_price = float(ex.price_to_precision(sym, tp_price))
+            pos_side = current_position_side(ex, sym)
+            place_algo_order(api_sym, protect_side, "TAKE_PROFIT_MARKET", tp_price, pos_side)
+            sys.stderr.write(f"Added fixed TP for {sym}\n")
+        except Exception as e:
+            sys.stderr.write(f"fixed TP setup failed for {p.get('symbol')}: {e}\n")
+
 
 # ── Strategy ───────────────────────────────────────────────
-def get_scanner_top(n=15):
-    """Get top N coins from scanner. Try live API first, fall back to cached file."""
-    cache_path = SCANNER_CACHE
+def get_scanner_data():
+    """Get all scanner rows. Live API first, cached file fallback."""
     try:
         r = retry_call(requests.get, SCANNER_URL, timeout=10)
         data = r.json()
         if isinstance(data, dict) and "data" in data:
-            return data["data"][:n]
+            return data["data"]
         elif isinstance(data, list):
-            return data[:n]
+            return data
     except:
         pass
-    # Fallback: read cached scan_result.json
     try:
-        if os.path.exists(cache_path):
-            with open(cache_path) as f:
+        if os.path.exists(SCANNER_CACHE):
+            with open(SCANNER_CACHE) as f:
                 data = json.load(f)
             if isinstance(data, list):
-                return data[:n]
+                return data
     except:
         pass
     return []
+
+
+def get_scanner_top(n=15):
+    """Get top N coins from scanner."""
+    return get_scanner_data()[:n]
 
 
 # ── Technical indicators (EMA, ADX, ATR on 1h candles) ─────
@@ -1160,6 +1162,17 @@ def analyze_opportunity(coin, positions, balance, model, state=None):
                 if entry_day == today:
                     return None, [f"{coin['symbol']} already opened today"]
 
+    # Do not re-enter a symbol that was just closed for a low score until it recovers.
+    if state:
+        for entry in reversed(state.get("trade_log", [])):
+            if (entry.get("action") == "close"
+                    and _base_symbol(entry.get("symbol")) == _base_symbol(coin["symbol"])):
+                if "score" in str(entry.get("reason", "")).lower():
+                    reentry_min = BLUE_CHIP_MIN_EXIT_SCORE if blue_chip else MIN_SCORE
+                    if score < reentry_min:
+                        return None, [f"recent score exit blocks re-entry until score>={reentry_min}"]
+                break
+
     # Signal grading
     if blue_chip and score < MIN_SCORE:
         conviction = "WEAK"
@@ -1192,35 +1205,120 @@ def analyze_opportunity(coin, positions, balance, model, state=None):
         "nominal_usd": nominal, "stop_loss_pct": stop_pct,
         "take_profit_pct": tp_pct, "leverage": leverage,
         "score": score, "funding": funding, "oi_mc": oi_mc, "ls_ratio": ls,
+        "market_state": str(coin.get("market_state", "")).upper(),
         "reason": reason
     }, []
 
-def check_exit(pos, coins, state, balance):
+def score_exit_threshold(entry_score_f):
+    """Adaptive score exit floor; low-score blue-chip entries get a lower absolute floor."""
+    if entry_score_f is None:
+        return MIN_SCORE
+    if entry_score_f < MIN_SCORE:
+        return max(BLUE_CHIP_MIN_EXIT_SCORE, entry_score_f - EXIT_SCORE_DROP)
+    return max(MIN_SCORE, entry_score_f - EXIT_SCORE_DROP)
+
+
+def score_exit_trigger(pos, coins, state):
+    """Return (triggered, threshold, current_score) for score-based exits."""
+    sym = pos["symbol"].replace("/USDT:USDT", "")
+    score = None
+    for c in coins:
+        if _base_symbol(c.get("symbol")) == sym:
+            score = c.get("score")
+            break
+    if score is None:
+        return False, None, None
+    try:
+        score_f = float(score)
+    except (TypeError, ValueError):
+        return False, None, None
+
+    open_entry = None
+    for e in state.get("trade_log", []):
+        if e.get("action") == "open" and _base_symbol(e.get("symbol")) == sym:
+            open_entry = e
+            break
+
+    entry_score = None
+    if open_entry is not None:
+        try:
+            entry_score = float(open_entry.get("entry_score"))
+        except (TypeError, ValueError):
+            entry_score = None
+    threshold = score_exit_threshold(entry_score)
+    return score_f < threshold, threshold, score_f
+
+
+def check_exit(pos, coins, state, balance, ignore_score_exit=False):
     """Should we close this position?"""
     sym = pos["symbol"].replace("/USDT:USDT", "")
     pnl = float(pos.get("unrealizedPnl", 0))
     entry = float(pos.get("entryPrice", 0))
+    side = str(pos.get("side", "long")).lower()
 
     cur = 0
-    funding_now = 0
+    funding_now = None
+    score = None
+    state_code = None
     for c in coins:
-        if c["symbol"] == sym:
-            cur = c["mark_price"]
-            funding_now = c.get("funding_rate", 0)
+        if _base_symbol(c.get("symbol")) == sym:
+            cur = float(c.get("mark_price") or 0)
+            funding_now = c.get("funding_rate")
+            score = c.get("score")
+            state_code = str(c.get("market_state", "")).upper()
             break
 
-    reasons = []
+    open_entry = None
+    for e in state.get("trade_log", []):
+        if e.get("action") == "open" and _base_symbol(e.get("symbol")) == sym:
+            open_entry = e
+            break
+
     if cur > 0 and entry > 0:
         pct = (cur - entry) / entry
-        if pos["side"] == "short": pct = -pct
+        if side == "short": pct = -pct
 
         # Last-resort software stop; normal SL/TP handled by exchange algo orders.
         if pct <= -0.30:
             return True, f"emergency close at {pct:.0%}", pnl
 
-    # Funding rate trap: holding through extreme funding settlement
-    if abs(funding_now) > 0.01:
-        return True, f"extreme funding ({funding_now:.2%}) — exit before settlement", pnl
+    if state_code:
+        entry_state = str((open_entry or {}).get("entry_state") or "").upper()
+        if side == "long" and state_code in ("B", "C"):
+            return True, f"state {state_code} no longer long-friendly", pnl
+        if side == "long" and entry_state in ("A", "D") and state_code == "N":
+            return True, f"state {entry_state}->N no longer long-friendly", pnl
+        if side == "short" and state_code != "C":
+            return True, f"state {state_code} no longer short-friendly", pnl
+
+    if not ignore_score_exit and score is not None:
+        try:
+            score_f = float(score)
+        except (TypeError, ValueError):
+            score_f = None
+        if score_f is not None:
+            entry_score = (open_entry or {}).get("entry_score")
+            if entry_score is not None:
+                try:
+                    entry_score_f = float(entry_score)
+                except (TypeError, ValueError):
+                    entry_score_f = None
+                if (entry_score_f is not None
+                        and score_f < entry_score_f - EXIT_SCORE_DROP):
+                    return True, f"score {score_f:.1f} dropped from {entry_score_f:.1f}", pnl
+            if score_f < MIN_SCORE:
+                return True, f"score {score_f:.1f} < {MIN_SCORE}", pnl
+
+    if funding_now is not None:
+        try:
+            funding_f = float(funding_now)
+        except (TypeError, ValueError):
+            funding_f = None
+        if funding_f is not None:
+            if side == "long" and funding_f > EXIT_ADVERSE_FUNDING_PCT:
+                return True, f"adverse funding {funding_f:.2%} for long", pnl
+            if side == "short" and funding_f < -EXIT_ADVERSE_FUNDING_PCT:
+                return True, f"adverse funding {funding_f:.2%} for short", pnl
 
     return False, "", 0
 
@@ -1230,28 +1328,67 @@ def run():
     ex = get_exchange()
     balance = get_balance()
     reset_daily(state, balance, ex)
+    save_state(state)
 
     model, phase = determine_model_and_phase(state, balance)
     model_cfg = RISK_MODELS[model]
     positions = get_active_positions()
-    coins = get_scanner_top(15)
+    coins_all = get_scanner_data()
+    coins = coins_all[:15]
 
     if not coins:
         print("[autotrade] No scanner data")
         return
 
     # ── Step 1: Check exits ──
+    state.setdefault("score_exit_pending", {})
+    held_bases = {_base_symbol(p["symbol"]) for p in positions}
+    state["score_exit_pending"] = {
+        k: v for k, v in state["score_exit_pending"].items() if k in held_bases
+    }
+    just_closed = set()
     for pos in positions:
-        should_close, reason, realized_pnl = check_exit(pos, coins, state, balance)
+        base = _base_symbol(pos["symbol"])
+        triggered, threshold, current_score = score_exit_trigger(pos, coins_all, state)
+        was_pending = base in state["score_exit_pending"]
+        score_confirmed = False
+        score_reason = ""
+        if triggered:
+            if was_pending:
+                score_confirmed = True
+                score_reason = f"score {current_score:.1f} < {threshold:.1f} confirmed"
+            else:
+                state["score_exit_pending"][base] = {
+                    "threshold": threshold,
+                    "score": current_score,
+                    "first_seen": datetime.now(timezone.utc).isoformat(),
+                }
+        else:
+            state["score_exit_pending"].pop(base, None)
+
+        should_close, reason, realized_pnl = check_exit(
+            pos, coins_all, state, balance, ignore_score_exit=True)
+        if should_close:
+            score_confirmed = True
+            score_reason = reason
+        elif score_confirmed:
+            should_close = True
+            reason = score_reason
+
         if should_close:
             sym = pos["symbol"].replace("/USDT:USDT", "")
             side = str(pos.get("side", "long")).lower()
             print(f"[autotrade] CLOSE {pos['symbol']}: {reason}")
+            just_closed.add(base)
             close_position(pos["symbol"])
-            record_close(pos["symbol"], side, realized_pnl, reason, ex=ex)
+            record_close(pos["symbol"], side, realized_pnl, reason, state=state, ex=ex)
+            state["score_exit_pending"].pop(base, None)
 
+    save_state(state)
     state = load_state()
     positions = get_active_positions()
+    cancel_legacy_trailing_orders()
+    ensure_fixed_take_profit_orders(positions, state)
 
     # ── Step 2: Circuit breaker ──
     if check_circuit_breaker(state, balance, ex):
@@ -1274,6 +1411,8 @@ def run():
     # ── Step 4: Scan for entry ──
     candidates = []
     for coin in coins:
+        if _base_symbol(coin.get("symbol")) in just_closed:
+            continue
         opp, skips = analyze_opportunity(coin, positions, balance, model, state)
         if opp:
             candidates.append(opp)
@@ -1320,7 +1459,8 @@ def run():
         "nominal_usd": best["nominal_usd"], "model": model, "phase": phase,
         "direction": best["direction"], "stop_loss_pct": best["stop_loss_pct"],
         "take_profit_pct": best["take_profit_pct"], "leverage": best.get("leverage", 10),
-        "time": datetime.now().isoformat()
+        "entry_score": best.get("score"), "entry_state": best.get("market_state"),
+        "time": datetime.now(timezone.utc).isoformat()
     })
 
     # ── Step 5: Summary ──
