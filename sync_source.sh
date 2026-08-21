@@ -14,6 +14,11 @@ PROTECTED=(
   "trading_bot/monitor_state.json"
 )
 
+PRE_FILE=$(mktemp)
+for p in "${PROTECTED[@]}"; do
+  echo "$p $(git hash-object "$p" 2>/dev/null || echo missing)" >> "$PRE_FILE"
+done
+
 changed=0
 for f in $(git diff --name-only HEAD origin/main); do
   skip=0
@@ -34,6 +39,16 @@ for f in $(git diff --name-only HEAD origin/main); do
     echo "SKIP $f (not present in origin/main)"
   fi
 done
+
+for p in "${PROTECTED[@]}"; do
+  pre=$(awk -v p="$p" '$1==p {print $2}' "$PRE_FILE")
+  cur=$(git hash-object "$p" 2>/dev/null || echo missing)
+  if [ "$pre" != "$cur" ]; then
+    echo "RESTORE $p"
+    git checkout HEAD -- "$p"
+  fi
+done
+rm -f "$PRE_FILE"
 
 if [ "$changed" -eq 1 ]; then
   git add -u
