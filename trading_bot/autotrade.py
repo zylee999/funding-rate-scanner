@@ -100,6 +100,10 @@ SIGNAL_CONFIG = {
     "WEAK": {"margin_pct": 0.05, "leverage": 5},
 }
 
+MAX_NOTIONAL_RATIO = 1.0
+MAX_LEVERAGE = 20
+LIQUIDATION_SAFETY = 0.9
+
 FEES_TAKER = 0.0005
 FEES_MAKER = 0.0002
 
@@ -233,18 +237,29 @@ def validate_trade(s: dict, balance: float, margin_usd: float) -> tuple[bool, st
 
 # ── Position sizing ────────────────────────────────────────────────────────────
 
-def position_params(balance: float, signal: str) -> tuple[float, float, int]:
+def position_params(
+    balance: float,
+    signal: str,
+    risk_pct: float,
+    stop_loss_pct: float,
+) -> tuple[float, float, int]:
     """
-    Returns (notional_usd, margin_usd, leverage).
+    Risk-first sizing.
 
-    STRONG: 10% margin @ 10x = 100% balance notional
-    MODERATE: 7.5% margin @ 8x = 60% balance notional
-    WEAK: 5% margin @ 5x = 25% balance notional
+    notional = balance * risk_pct / stop_loss_pct
+    leverage is capped so stop_loss_pct * leverage <= LIQUIDATION_SAFETY.
     """
     cfg = SIGNAL_CONFIG.get(signal, SIGNAL_CONFIG["WEAK"])
-    margin = round(balance * cfg["margin_pct"], 2)
-    notional = round(margin * cfg["leverage"], 2)
-    return notional, margin, cfg["leverage"]
+    sl = max(stop_loss_pct, 0.001)
+    notional = balance * risk_pct / sl
+    notional = min(notional, balance * MAX_NOTIONAL_RATIO)
+
+    max_lev_from_sl = int(LIQUIDATION_SAFETY / sl)
+    leverage = min(cfg["leverage"], max_lev_from_sl, MAX_LEVERAGE)
+    leverage = max(leverage, 1)
+
+    margin = notional / leverage
+    return round(notional, 2), round(margin, 2), leverage
 
 
 # ── Technical indicators (1h OHLCV) ───────────────────────────────────────────
@@ -348,6 +363,7 @@ def analyze_opportunity(
     held: list[str],
     opened_today: list[str],
     balance: float,
+    risk_pct: float = 0.01,
 ) -> tuple[Optional[dict], list[str]]:
     symbol = coin.get("symbol", "")
     score = float(coin.get("score") or 0)
@@ -400,9 +416,9 @@ def analyze_opportunity(
         return None, ["price below EMA50(1h)"]
 
     # Five-tier signal grading, highest priority first.
-    strong = oi_mc > 10 and funding < -0.003 and ls < 1.5
-    moderate = oi_mc > 10 and ls > 4 and -5 <= chg24 <= 5
-    weak_bias = score > 55 and oi_mc > 5
+    strong = oi_mc > 0.10 and funding < -0.003 and ls < 1.5
+    moderate = oi_mc > 0.10 and ls > 4 and -5 <= chg24 <= 5
+    weak_bias = score > 55 and oi_mc > 0.05
     weak_safe = score > 50 and mc > 5_000_000
 
     if strong:
@@ -428,9 +444,11 @@ def analyze_opportunity(
     else:
         return None, ["no signal grade matched"]
 
-    notional, margin, leverage = position_params(balance, signal)
     sl_pct = max(SL_ATR_MULT * tech["atr_pct"], SL_MIN)
     tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
+    notional, margin, leverage = position_params(
+        balance, signal, risk_pct, sl_pct
+    )
 
     return {
         "symbol": symbol,
@@ -518,6 +536,9 @@ def recalculate_daily_loss(state: dict) -> None:
             if not ts:
                 continue
             if datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%Y-%m-%d") != today:
+                continue
+            income_type = item.get("type") or (item.get("info") or {}).get("incomeType")
+            if income_type != "REALIZED_PNL":
                 continue
             income = float(item.get("income", 0) or 0)
             if income < 0:
@@ -626,34 +647,78 @@ def open_position(
     if qty <= 0:
         raise ValueError(f"Computed quantity is zero for {symbol} notional={notional_usd}")
 
-    # Entry: limit then market fallback.
-    entry_order = None
-    open_price = price
+    # Entry: limit then market fallback, reconciling fills to avoid double sizing.
+    filled_qty = 0.0
+    filled_cost = 0.0
     try:
         limit_px = float(ex.price_to_precision(sym, price * 0.999))
-        entry_order = ex.create_order(sym, "limit", "buy", qty, limit_px)
+        limit_order = ex.create_order(sym, "limit", "buy", qty, limit_px)
         time.sleep(3)
-        o = ex.fetch_order(entry_order["id"], sym)
-        if o["status"] != "closed":
-            ex.cancel_order(entry_order["id"], sym)
-            entry_order = ex.create_order(sym, "market", "buy", qty)
-    except Exception:
-        entry_order = ex.create_order(sym, "market", "buy", qty)
+        order = ex.fetch_order(limit_order["id"], sym)
+        partial_qty = float(order.get("filled", 0) or 0)
+        partial_cost = float(order.get("cost", 0) or 0) or (
+            partial_qty * float(order.get("average") or price)
+        )
+        filled_qty += partial_qty
+        filled_cost += partial_cost
 
-    open_price = float(entry_order.get("average") or entry_order.get("price") or price)
-    cost = float(entry_order.get("cost") or open_price * qty)
+        if order["status"] != "closed":
+            ex.cancel_order(limit_order["id"], sym)
+            remaining = qty - filled_qty
+            if remaining > 0:
+                market_order = ex.create_order(sym, "market", "buy", remaining)
+                market_qty = float(
+                    market_order.get("filled")
+                    or market_order.get("amount")
+                    or remaining
+                )
+                market_cost = float(market_order.get("cost", 0) or 0) or (
+                    market_qty * float(market_order.get("average") or price)
+                )
+                filled_qty += market_qty
+                filled_cost += market_cost
+    except Exception:
+        # Reconcile against the exchange before any fallback market order.
+        try:
+            existing_qty = sum(
+                abs(float(p.get("contracts", 0) or 0))
+                for p in ex.fetch_positions([sym])
+            )
+        except Exception:
+            existing_qty = 0.0
+        filled_qty = existing_qty
+        filled_cost = existing_qty * price
+        remaining = qty - filled_qty
+        if remaining > 0:
+            market_order = ex.create_order(sym, "market", "buy", remaining)
+            market_qty = float(
+                market_order.get("filled")
+                or market_order.get("amount")
+                or remaining
+            )
+            market_cost = float(market_order.get("cost", 0) or 0) or (
+                market_qty * float(market_order.get("average") or price)
+            )
+            filled_qty += market_qty
+            filled_cost += market_cost
+
+    if filled_qty <= 0:
+        raise ValueError(f"Entry produced zero filled quantity for {symbol}")
+
+    open_price = filled_cost / filled_qty if filled_qty > 0 else price
+    cost = filled_cost
     open_ts = int(time.time() * 1000)
 
     sl_px = float(ex.price_to_precision(sym, open_price * (1 - stop_loss_pct)))
     tp_px = float(ex.price_to_precision(sym, open_price * (1 + take_profit_pct)))
 
     try:
-        sl_order, tp_order = _place_bracket(ex, sym, qty, sl_px, tp_px)
+        sl_order, tp_order = _place_bracket(ex, sym, filled_qty, sl_px, tp_px)
     except Exception as e:
         # SL could not be verified: close the entry immediately.
         sys.stderr.write(f"[CRITICAL] SL placement failed for {symbol}: {e} - closing entry\n")
         try:
-            ex.create_order(sym, "market", "sell", qty, params={"reduceOnly": True})
+            ex.create_order(sym, "market", "sell", filled_qty, params={"reduceOnly": True})
         except Exception as ce:
             sys.stderr.write(f"[CRITICAL] emergency close also failed: {ce}\n")
         raise RuntimeError(f"SL failed for {symbol}: {e}") from e
@@ -664,7 +729,7 @@ def open_position(
         "side": "long",
         "entry_price": open_price,
         "notional_usd": cost,
-        "quantity": qty,
+        "quantity": filled_qty,
         "leverage": leverage,
         "stop_loss": sl_px,
         "take_profit": tp_px,
@@ -732,6 +797,22 @@ def get_balance() -> float:
     return float((b.get("USDT") or {}).get("free", 0) or 0)
 
 
+def get_account_equity() -> float:
+    """Wallet balance + unrealized PnL, used for risk sizing and circuit breaker."""
+    b = get_exchange().fetch_balance()
+    wallet = float((b.get("USDT") or {}).get("total", 0) or 0)
+    if wallet <= 0:
+        wallet = float((b.get("USDT") or {}).get("free", 0) or 0)
+    try:
+        unreal = sum(
+            float(p.get("unrealizedPnl") or 0)
+            for p in get_active_positions()
+        )
+    except Exception:
+        unreal = 0.0
+    return wallet + unreal
+
+
 def get_active_positions() -> list[dict]:
     raw = get_exchange().fetch_positions()
     return [p for p in raw if abs(float(p.get("contracts", 0) or 0)) > 0]
@@ -741,11 +822,12 @@ def get_active_positions() -> list[dict]:
 
 def run():
     state = load_state()
-    balance = get_balance()
+    balance = get_account_equity()
     reset_daily(state, balance)
     recalculate_daily_loss(state)
 
     model, phase = determine_model_and_phase(state, balance)
+    model_cfg = RISK_MODELS[model]
     positions = get_active_positions()
     coins = get_scanner_top(30)
 
@@ -810,7 +892,9 @@ def run():
     opened_today = state.get("opened_today", {}).get("symbols", [])
     candidates = []
     for coin in coins:
-        opp, skips = analyze_opportunity(coin, held, opened_today, balance)
+        opp, skips = analyze_opportunity(
+            coin, held, opened_today, balance, model_cfg["risk_pct"]
+        )
         if opp:
             candidates.append(opp)
         elif skips:

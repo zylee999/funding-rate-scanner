@@ -19,6 +19,7 @@ BINANCE_PREMIUM_INDEX = "https://fapi.binance.com/fapi/v1/premiumIndex"
 BINANCE_OPEN_INTEREST = "https://fapi.binance.com/fapi/v1/openInterest"
 BINANCE_TICKER_24HR = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
+BINANCE_DEPTH = "https://fapi.binance.com/fapi/v1/depth"
 COINPAPRIKA_API = "https://api.coinpaprika.com/v1"
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 
@@ -83,6 +84,28 @@ async def fetch_ls(session, symbol, sem):
             return symbol, float(data[0].get("longShortRatio", 0)) if data else 0.0
         except Exception:
             return symbol, 0.0
+
+
+async def fetch_depth(session, symbol, sem):
+    async with sem:
+        try:
+            data = await _retry(session, BINANCE_DEPTH, params={"symbol": symbol, "limit": 10})
+            bids = [(float(b[0]), float(b[1])) for b in data.get("bids", [])]
+            asks = [(float(a[0]), float(a[1])) for a in data.get("asks", [])]
+            if not bids or not asks:
+                return symbol, {"bid_depth_0_5pct": 0.0, "ask_depth_0_5pct": 0.0}
+            best_bid = bids[0][0]
+            best_ask = asks[0][0]
+            bid_threshold = best_bid * 0.995
+            ask_threshold = best_ask * 1.005
+            bid_depth = sum(qty * price for price, qty in bids if price >= bid_threshold)
+            ask_depth = sum(qty * price for price, qty in asks if price <= ask_threshold)
+            return symbol, {
+                "bid_depth_0_5pct": round(bid_depth, 2),
+                "ask_depth_0_5pct": round(ask_depth, 2),
+            }
+        except Exception:
+            return symbol, {"bid_depth_0_5pct": 0.0, "ask_depth_0_5pct": 0.0}
 
 
 async def fetch_mc_coinpaprika(session):
@@ -187,6 +210,16 @@ async def scan_async():
         ls_results = dict(await asyncio.gather(*ls_tasks))
         sys.stderr.write(f"  OI: {sum(1 for v in oi_results.values() if v > 0)}, L/S: {sum(1 for v in ls_results.values() if v > 0)}\n")
 
+        # Depth for the same top-30 set as the sync worker, with a tight semaphore.
+        top_by_rate = sorted(
+            symbols,
+            key=lambda s: abs(float((premium.get(s, {}) or {}).get("lastFundingRate", 0) or 0)),
+            reverse=True,
+        )[:30]
+        depth_sem = asyncio.Semaphore(3)
+        depth_tasks = [fetch_depth(session, s, depth_sem) for s in top_by_rate]
+        depth_map = dict(await asyncio.gather(*depth_tasks))
+
     # Build result using shared scoring module
     from scoring import calculate_score, get_oi_deltas
 
@@ -234,7 +267,14 @@ async def scan_async():
             "apr": round(apr, 1),
             "ls_ratio": round(ls, 2) if ls > 0 else None,
             "oi_delta": oi_delta if oi_delta else None,
-            "_fr": funding_rate, "_oi_mc": oi_mc_ratio, "_od": oi_delta, "_ls": ls, "_oi": oi,
+            "_fr": funding_rate,
+            "_oi_mc": oi_mc_ratio,
+            "_od": oi_delta,
+            "_ls": ls,
+            "_oi": oi,
+            "_depth_bid": depth_map.get(symbol, {}).get("bid_depth_0_5pct", 0.0),
+            "_depth_ask": depth_map.get(symbol, {}).get("ask_depth_0_5pct", 0.0),
+            "_vol_1h": abs(price_change_pct) / 100 / (24 ** 0.5),
         })
 
     # Post-process: compute DBS-powered scores with max_vol
@@ -252,6 +292,9 @@ async def scan_async():
             oi_delta=r.pop("_od", 0.0),
             oi_zscore=oi_z,
             lsr_deviation=lsr_dev,
+            depth_bid=r.pop("_depth_bid", 0.0),
+            depth_ask=r.pop("_depth_ask", 0.0),
+            volatility_1h=r.pop("_vol_1h", 0.0),
         )
         r["score"] = score
         r["market_state"] = state

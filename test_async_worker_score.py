@@ -44,6 +44,10 @@ async def _fake_ls(session, symbol, sem):
     return symbol, 1.0
 
 
+async def _fake_depth(session, symbol, sem):
+    return symbol, {"bid_depth_0_5pct": 5000.0, "ask_depth_0_5pct": 5000.0}
+
+
 def test_scan_async_exposes_numeric_score_state_and_dbs(monkeypatch):
     monkeypatch.setattr(async_worker, "fetch_symbols", _fake_symbols)
     monkeypatch.setattr(async_worker, "fetch_premium", _fake_premium)
@@ -52,6 +56,7 @@ def test_scan_async_exposes_numeric_score_state_and_dbs(monkeypatch):
     monkeypatch.setattr(async_worker, "fetch_mc_coingecko", _fake_mc_coingecko)
     monkeypatch.setattr(async_worker, "fetch_oi", _fake_oi)
     monkeypatch.setattr(async_worker, "fetch_ls", _fake_ls)
+    monkeypatch.setattr(async_worker, "fetch_depth", _fake_depth)
     monkeypatch.setattr(scoring, "get_oi_deltas", lambda symbols: {})
 
     import alerts

@@ -142,7 +142,7 @@ try:
             pass
 
         # Composite score using shared module (v4: returns score, state, dbs)
-        volatility_1h = abs(c.price_change_pct) / 24 / 100
+        volatility_1h = abs(c.price_change_pct) / 100 / (24 ** 0.5)
         score, market_state, dbs = calculate_score(
             funding_rate=c.funding_rate,
             oi_mc_ratio=c.oi_mc_ratio,
