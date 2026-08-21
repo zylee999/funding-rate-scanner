@@ -596,7 +596,22 @@ def fetch_realized_pnl(symbol: str, since_ms: int) -> float:
 def recalculate_daily_loss(state: dict) -> None:
     try:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        incomes = get_exchange().fetch_income_history("USDT", limit=200)
+        ex = get_exchange()
+        if hasattr(ex, "fetch_income_history"):
+            incomes = ex.fetch_income_history("USDT", limit=200)
+        elif hasattr(ex, "fapiPrivateGetIncome"):
+            raw = ex.fapiPrivateGetIncome({"limit": 200})
+            incomes = [
+                {
+                    "timestamp": item.get("time"),
+                    "type": item.get("incomeType"),
+                    "income": item.get("income"),
+                    "info": item,
+                }
+                for item in raw
+            ]
+        else:
+            return
         losses = 0.0
         for item in incomes:
             ts = item.get("timestamp")
