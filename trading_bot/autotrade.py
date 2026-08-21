@@ -83,6 +83,7 @@ MIN_DEPTH_MULT = 0.25      # require 0.5% depth to cover at least 25% of nominal
 MAX_CORRELATION = 0.85     # reject candidate too correlated with an open position
 CORRELATION_WINDOW = 24    # hourly returns used for correlation
 EXIT_SCORE_DROP = 10.0     # close when scanner score drops this much from entry
+EXIT_MIN_SCORE = 40.0      # ordinary-position absolute exit floor
 BLUE_CHIP_MIN_EXIT_SCORE = 35.0  # lower absolute floor for low-score blue-chip entries
 EXIT_ADVERSE_FUNDING_PCT = 0.01  # close when funding turns adverse beyond this
 # SHORT ONLY IN C: market_state C + positive funding extreme; A/B/D/N remain long-only or blocked.
@@ -1071,8 +1072,31 @@ def get_symbol_technicals(symbol):
     except Exception:
         return None
 
+def announcement_block_reason(coin):
+    """Return a blocking reason if a Binance announcement forbids new entries.
+
+    Returns None when the coin is allowed to trade. The scanner populates
+    ``trade_allowed`` / ``announcement_critical`` / ``announcement_impact`` /
+    ``announcement_reason`` from Binance official announcements.
+    """
+    symbol = str(coin.get("symbol", "") or "")
+    if coin.get("trade_allowed") is False:
+        return coin.get("announcement_reason") or (
+            f"Binance announcement: {symbol} trading restricted")
+    if coin.get("announcement_critical") or \
+            str(coin.get("announcement_impact", "") or "").lower() == "bearish":
+        return coin.get("announcement_reason") or (
+            f"Binance announcement: {symbol} critical bearish event")
+    return None
+
+
 def analyze_opportunity(coin, positions, balance, model, state=None):
     """Signal analysis → direction + conviction-graded position size (long/short)."""
+    # ── Binance announcement gate (delisting / settlement / critical bearish) ──
+    block = announcement_block_reason(coin)
+    if block:
+        return None, [block]
+
     score = coin["score"]
     funding = coin["funding_rate"]
     oi_mc = coin["oi_mc_pct"]
@@ -1212,10 +1236,10 @@ def analyze_opportunity(coin, positions, balance, model, state=None):
 def score_exit_threshold(entry_score_f):
     """Adaptive score exit floor; low-score blue-chip entries get a lower absolute floor."""
     if entry_score_f is None:
-        return MIN_SCORE
+        return EXIT_MIN_SCORE
     if entry_score_f < MIN_SCORE:
         return max(BLUE_CHIP_MIN_EXIT_SCORE, entry_score_f - EXIT_SCORE_DROP)
-    return max(MIN_SCORE, entry_score_f - EXIT_SCORE_DROP)
+    return max(EXIT_MIN_SCORE, entry_score_f - EXIT_SCORE_DROP)
 
 
 def score_exit_trigger(pos, coins, state):
@@ -1306,8 +1330,8 @@ def check_exit(pos, coins, state, balance, ignore_score_exit=False):
                 if (entry_score_f is not None
                         and score_f < entry_score_f - EXIT_SCORE_DROP):
                     return True, f"score {score_f:.1f} dropped from {entry_score_f:.1f}", pnl
-            if score_f < MIN_SCORE:
-                return True, f"score {score_f:.1f} < {MIN_SCORE}", pnl
+            if score_f < EXIT_MIN_SCORE:
+                return True, f"score {score_f:.1f} < {EXIT_MIN_SCORE}", pnl
 
     if funding_now is not None:
         try:
