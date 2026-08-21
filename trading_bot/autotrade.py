@@ -23,6 +23,9 @@ from typing import Optional
 import ccxt
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tv_filter
+
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -973,6 +976,13 @@ def run():
             sys.stderr.write(f"[skip] {coin.get('symbol', '')} - NO_REASON\n")
 
     candidates.sort(key=lambda o: o["score"], reverse=True)
+    trend_before = sum(1 for c in candidates if c.get("mode") == "trend")
+    candidates = tv_filter.apply_trend_filter(candidates)
+    trend_after = sum(1 for c in candidates if c.get("mode") == "trend")
+    if trend_before or trend_after:
+        sys.stderr.write(
+            f"[tv_filter] trend candidates {trend_before} -> {trend_after}\n"
+        )
     if not candidates:
         print("[autotrade] No qualified candidates")
         save_state(state)
