@@ -221,7 +221,7 @@ async def scan_async():
         depth_map = dict(await asyncio.gather(*depth_tasks))
 
     # Build result using shared scoring module
-    from scoring import calculate_score, get_oi_deltas
+    from scoring import calculate_score, get_oi_deltas, validate_market_data
 
     now_ms = int(time.time() * 1000)
     symbols_list = [s for s in symbols]
@@ -280,6 +280,25 @@ async def scan_async():
     # Post-process: compute DBS-powered scores with max_vol
     import history
     for r in result:
+        data_ok, data_reason = validate_market_data(
+            r["market_cap"], r["volume_24h"], r.get("_oi_mc", 0.0)
+        )
+        if not data_ok:
+            r.pop("_fr", None)
+            r.pop("_oi_mc", None)
+            r.pop("_od", None)
+            r.pop("_ls", None)
+            r.pop("_oi", None)
+            r.pop("_depth_bid", None)
+            r.pop("_depth_ask", None)
+            r.pop("_vol_1h", None)
+            r["score"] = 0.0
+            r["market_state"] = "N"
+            r["dbs"] = 0.0
+            r["data_invalid"] = True
+            r["data_invalid_reason"] = data_reason
+            continue
+
         oi_z = history.get_oi_zscore(r["symbol"], r.pop("_oi"))
         lsr_dev = history.get_lsr_deviation(r["symbol"], r.pop("_ls"))
         score, state, dbs = calculate_score(
@@ -299,6 +318,8 @@ async def scan_async():
         r["score"] = score
         r["market_state"] = state
         r["dbs"] = dbs
+        r["data_invalid"] = False
+        r["data_invalid_reason"] = None
 
     result.sort(key=lambda x: x["score"], reverse=True)
     elapsed = time.time() - t0

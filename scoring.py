@@ -15,6 +15,25 @@ import math
 import sys
 
 
+MAX_VOLUME_TO_MC_RATIO = 20.0
+MAX_OI_MC_RATIO = 10.0
+
+
+def validate_market_data(
+    market_cap: float,
+    volume_24h: float,
+    oi_mc_ratio: float,
+) -> tuple[bool, str]:
+    """Return (valid, reason)."""
+    if market_cap <= 0:
+        return False, "missing market cap"
+    if volume_24h > market_cap * MAX_VOLUME_TO_MC_RATIO:
+        return False, "market cap inconsistent with 24h volume"
+    if oi_mc_ratio > MAX_OI_MC_RATIO:
+        return False, "oi/mc ratio out of range"
+    return True, ""
+
+
 def calculate_dbs(
     funding_rate: float,
     oi_zscore: float = 0.0,
