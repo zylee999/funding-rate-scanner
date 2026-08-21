@@ -79,21 +79,10 @@ def qualify(row: dict | None, cfg: TradingConfig) -> tuple[bool, list[str]]:
         return False, ["no scanner row"]
 
     reasons: list[str] = []
-    score = _num(row.get("score"))
-    funding = _num(row.get("funding_rate"))
     chg24 = _num(row.get("price_change_pct"))
     mc = _num(row.get("market_cap"))
-    volume = _num(row.get("volume_24h"))
     ls = _num(row.get("ls_ratio"))
     oi_delta = row.get("oi_delta")
-
-    bluechip = (
-        volume >= cfg.bluechip_vol
-        and 0 < ls < cfg.bluechip_ls
-        and abs(funding) <= cfg.bluechip_funding
-    )
-    if score < cfg.min_score and not bluechip:
-        reasons.append("score below gate")
 
     if abs(chg24) > cfg.max_chg_24h:
         reasons.append("24h extreme move")

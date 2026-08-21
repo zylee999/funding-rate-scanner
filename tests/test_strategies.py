@@ -21,11 +21,19 @@ def test_orb_breakout_long():
 def test_orb_fade_short_in_c_state():
     cfg = TradingConfig()
     sig = orb_fade(
-        "BTCUSDT", 100.0, 99.0, 101.0, policy_for("C"), cfg, _ind(), 1
+        "BTCUSDT", 100.0, 99.0, 101.0, policy_for("C"), cfg, _ind(er=0.2), 1
     )
     assert sig is not None
     assert sig.side == "short" and sig.kind == "orb_fade"
     assert sig.target < sig.entry < sig.stop
+
+
+def test_orb_fade_rejects_trend_regime():
+    cfg = TradingConfig()
+    sig = orb_fade(
+        "BTCUSDT", 100.0, 99.0, 101.0, policy_for("C"), cfg, _ind(er=0.8), 1
+    )
+    assert sig is None
 
 
 def test_taylor_long_buy_day():
@@ -49,7 +57,7 @@ def test_evaluate_prefers_fade_in_c_state():
         Bar(1, 100.0, 102.0, 99.0, 101.0),
     ]
     sig = evaluate(
-        "BTCUSDT", "C", or_bars, bars, [], policy_for("C"), cfg, _ind(), 1
+        "BTCUSDT", "C", or_bars, bars, [], policy_for("C"), cfg, _ind(er=0.2), 1
     )
     assert sig is not None
     assert sig.kind == "orb_fade"

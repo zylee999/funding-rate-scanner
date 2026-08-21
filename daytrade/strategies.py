@@ -45,7 +45,7 @@ def orb_breakout(
     bps = _bps(cfg)
     sl = _stop_pct(cfg, ind)
     tp = _target_pct(cfg, ind)
-    trend_ok = ind["adx"] >= cfg.adx_min
+    trend_ok = ind["adx"] >= cfg.adx_min and ind.get("er", 0) >= cfg.er_trend_min
 
     if (
         policy.long_ok
@@ -85,13 +85,15 @@ def orb_fade(
     bps = _bps(cfg)
     sl = _stop_pct(cfg, ind)
 
-    if policy.fade_long and last_close < or_low * (1 - bps):
+    noise_ok = ind.get("er", 0) <= cfg.er_noise_max
+
+    if policy.fade_long and noise_ok and last_close < or_low * (1 - bps):
         entry = or_low * (1 - bps)
         return Signal(
             symbol, "long", "orb_fade", entry, entry * (1 - sl), or_high,
             ts, {"or_high": or_high, "or_low": or_low},
         )
-    if policy.fade_short and last_close > or_high * (1 + bps):
+    if policy.fade_short and noise_ok and last_close > or_high * (1 + bps):
         entry = or_high * (1 + bps)
         return Signal(
             symbol, "short", "orb_fade", entry, entry * (1 + sl), or_low,
@@ -116,11 +118,13 @@ def taylor(
 ) -> Signal | None:
     bps = _bps(cfg)
     sl = _stop_pct(cfg, ind)
+    trend_ok = ind["adx"] >= cfg.adx_min and ind.get("er", 0) >= cfg.er_trend_min
     lower_open = current_open < prior_close * (1 - 0.0005)
     higher_open = current_open > prior_close * (1 + 0.0005)
 
     if (
-        policy.long_ok
+        trend_ok
+        and policy.long_ok
         and prior_close > prior_open
         and lower_open
         and current_low <= prior_low * (1 + 0.0002)
@@ -129,9 +133,10 @@ def taylor(
         return Signal(
             symbol, "long", "taylor", entry, entry * (1 - sl), prior_high,
             ts, {"prior_high": prior_high, "prior_low": prior_low},
-        )
+    )
     if (
-        policy.short_ok
+        trend_ok
+        and policy.short_ok
         and prior_close < prior_open
         and higher_open
         and current_high >= prior_high * (1 - 0.0002)

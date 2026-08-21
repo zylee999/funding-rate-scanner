@@ -36,9 +36,14 @@ def test_qualify_passes():
     assert qualify(_row(), TradingConfig())[0] is True
 
 
-def test_qualify_fails_on_low_score():
-    ok, reasons = qualify(_row(score=10.0, volume_24h=1_000.0), TradingConfig())
-    assert not ok and "score below gate" in reasons
+def test_qualify_ignores_funding_score_for_momentum():
+    # A low scanner score and extreme positive funding should no longer gate an
+    # intraday momentum strategy; funding direction is handled by policy_for().
+    ok, reasons = qualify(
+        _row(score=10.0, funding_rate=0.01, volume_24h=1_000_000_000.0),
+        TradingConfig(),
+    )
+    assert ok and "score below gate" not in reasons
 
 
 def test_qualify_fails_on_market_cap():
