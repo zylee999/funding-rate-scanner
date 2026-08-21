@@ -20,23 +20,14 @@ def fmt_mc(v):
 def get_scanner_data():
     return requests.get(URL, timeout=10).json()['data']
 
-def _get_json(url, retries=2):
-    for attempt in range(retries):
-        try:
-            r = requests.get(url, timeout=8)
-            if r.status_code == 200:
-                return r.json()
-        except Exception:
-            pass
-        if attempt < retries - 1:
-            time.sleep(1)
-    raise RuntimeError(f"Binance API request failed: {url}")
-
 def get_klines(symbol):
-    return _get_json(f"{KLINES_4H}&symbol={symbol}"), _get_json(f"{KLINES_1H}&symbol={symbol}")
+    r4 = requests.get(f"{KLINES_4H}&symbol={symbol}", timeout=10)
+    r1 = requests.get(f"{KLINES_1H}&symbol={symbol}", timeout=10)
+    return r4.json(), r1.json()
 
 def get_ticker(symbol):
-    return _get_json(f"{TICKER}?symbol={symbol}")
+    r = requests.get(f"{TICKER}?symbol={symbol}", timeout=10)
+    return r.json()
 
 def analyze_chart(symbol, c):
     """Deep chart analysis → directional bias, entry, stop, target."""
@@ -184,39 +175,6 @@ def analyze_chart(symbol, c):
     }
 
 
-def fallback_plan(c):
-    """Minimal plan from scanner snapshot when live chart data is unavailable."""
-    price = float(c.get('mark_price') or 0)
-    funding = c.get('funding_rate') or 0
-    ls = c.get('ls_ratio') or 1.0
-    chg = c.get('price_change_pct') or 0
-    reasoning = ["Binance 实时K线暂时不可用，以下按扫描器快照给出参考计划"]
-
-    if price <= 0:
-        direction, entry, stop, target = "观望", "等待K线恢复", "—", "—"
-        reasoning.append("无有效标记价格，暂不给出具体入场/止损")
-    elif abs(chg) > 30:
-        direction, entry, stop, target = "观望", "等待回踩或突破确认", "—", "—"
-        reasoning.append(f"24h 波动 {chg:+.1f}%，避免追高/追空")
-    elif funding < -0.005:
-        direction, entry, stop, target = "做多", f"${price:.6f}", f"${price*0.97:.6f}", f"${price*1.08:.6f}"
-        reasoning.append(f"负费率 {funding*100:.2f}%，做多可吃资金费")
-    elif ls > 3:
-        direction, entry, stop, target = "做多", f"${price:.6f}", f"${price*0.97:.6f}", f"${price*1.08:.6f}"
-        reasoning.append(f"L/S={ls:.1f}，多头拥挤，短周期偏多")
-    elif ls < 0.7:
-        direction, entry, stop, target = "做空", f"${price:.6f}", f"${price*1.03:.6f}", f"${price*0.92:.6f}"
-        reasoning.append(f"L/S={ls:.2f}，空头拥挤，偏空")
-    else:
-        direction, entry, stop, target = "观望", "等待突破确认", "—", "—"
-        reasoning.append("方向暂不明确，等K线恢复后补充确认")
-
-    return {
-        'price': price, 'direction': direction, 'entry': entry,
-        'stop': stop, 'target': target, 'reasoning': reasoning
-    }
-
-
 def refresh_scanner():
     """Run a fresh scan if data is older than 30 min."""
     import subprocess, os as _os
@@ -272,7 +230,7 @@ def format_report():
             break
         ch = analyze_chart(c['symbol'], c)
         if ch is None:
-            ch = fallback_plan(c)
+            continue
         analyzed += 1
         idx = analyzed - 1
 

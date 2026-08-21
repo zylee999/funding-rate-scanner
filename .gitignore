@@ -1,11 +1,5 @@
 # Cache / runtime
-.env
 scan_result.json
-funding_history.db
-alert_state.json
-trading_bot/state.json
-trading_bot/monitor_state.json
-trading_bot/state.json.lock
 *.pyc
 __pycache__/
 nohup.out
@@ -22,3 +16,19 @@ test.html
 web_server.py
 *.jpg
 *.txt
+
+# Environment / secrets
+.env
+
+# Runtime data
+funding_history.db
+alert_state.json
+.announcements_cache.json
+mc_cache.json
+trading_bot/state.json
+trading_bot/.env
+daytrade_state.db
+paper_state.json
+
+# Docker volumes
+data/

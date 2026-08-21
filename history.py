@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     countdown_sec INTEGER,
     apr REAL,
     mc_source TEXT,
+    market_state TEXT,
+    dbs REAL,
+    oi_delta REAL,
     FOREIGN KEY (scan_id) REFERENCES scans(id),
     UNIQUE(scan_id, symbol)
 );
@@ -50,7 +53,17 @@ CREATE INDEX IF NOT EXISTS idx_scans_at ON scans(scanned_at);
 def init_db():
     """Create tables if they don't exist."""
     conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    migrations = [
+        ("market_state", "ALTER TABLE snapshots ADD COLUMN market_state TEXT"),
+        ("dbs", "ALTER TABLE snapshots ADD COLUMN dbs REAL"),
+        ("oi_delta", "ALTER TABLE snapshots ADD COLUMN oi_delta REAL"),
+    ]
+    for col, ddl in migrations:
+        if col not in cols:
+            conn.execute(ddl)
     conn.commit()
     return conn
 
@@ -81,14 +94,18 @@ def save_scan(data: list[dict]) -> int:
             coin.get("countdown_sec"),
             coin.get("apr"),
             coin.get("mc_source", ""),
+            coin.get("market_state", "N"),
+            coin.get("dbs"),
+            coin.get("oi_delta"),
         ))
 
     conn.executemany("""
         INSERT OR REPLACE INTO snapshots
         (scan_id, symbol, funding_rate, funding_rate_pct, mark_price,
          open_interest_usd, oi_mc_ratio, volume_24h, price_change_pct,
-         ls_ratio, market_cap, score, countdown_sec, apr, mc_source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ls_ratio, market_cap, score, countdown_sec, apr, mc_source,
+         market_state, dbs, oi_delta)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, rows)
     conn.commit()
     conn.close()
@@ -162,35 +179,68 @@ def cleanup_old_data(days: int = 30):
     conn.close()
 
 
-def get_oi_changes(symbols: list[str] = None) -> dict[str, float]:
-    """Get OI change between the last two scans for each symbol.
+def get_oi_changes(symbols: list[str] = None, lookback_minutes: int = 60) -> dict[str, float]:
+    """Get OI change over a longer lookback window (default 1 hour).
     Returns {symbol: oi_change_pct} where positive = OI increasing.
     """
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
 
-    # Get latest two scan IDs
-    scans = conn.execute(
-        "SELECT id FROM scans ORDER BY scanned_at DESC LIMIT 2"
-    ).fetchall()
+    # Get latest scan
+    latest = conn.execute(
+        "SELECT id, scanned_at FROM scans ORDER BY scanned_at DESC LIMIT 1"
+    ).fetchone()
 
-    if len(scans) < 2:
+    if latest is None:
         conn.close()
         return {}
 
-    scan_new, scan_old = scans[0]["id"], scans[1]["id"]
+    scan_new = latest["id"]
+    # Find a scan at least lookback_minutes before the latest scan
+    # Use julianday for correct timestamp comparison (avoids 'T' vs ' ' lexicographic bug)
+    older = conn.execute(
+        "SELECT id, scanned_at FROM scans WHERE julianday(scanned_at) <= julianday(?, ?) ORDER BY julianday(scanned_at) DESC LIMIT 1",
+        (latest["scanned_at"], f"-{lookback_minutes} minutes")
+    ).fetchone()
+
+    if older is None:
+        # Fallback: use the immediately previous scan
+        older = conn.execute(
+            "SELECT id, scanned_at FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
+            (scan_new,)
+        ).fetchone()
+
+    if older is None:
+        conn.close()
+        return {}
+
+    scan_old = older["id"]
+
+    # Ignore noise when the two snapshots are too close together.
+    try:
+        latest_raw = latest["scanned_at"]
+        old_raw = older["scanned_at"]
+        latest_str = latest_raw.replace("Z", "+00:00") if isinstance(latest_raw, str) else str(latest_raw)
+        old_str = old_raw.replace("Z", "+00:00") if isinstance(old_raw, str) else str(old_raw)
+        latest_dt = datetime.fromisoformat(latest_str)
+        old_dt = datetime.fromisoformat(old_str)
+        if (latest_dt - old_dt).total_seconds() < 900:
+            conn.close()
+            return {}
+    except Exception:
+        pass
 
     query = """
-        SELECT s1.symbol, s1.open_interest_usd AS oi_new, s2.open_interest_usd AS oi_old
+        SELECT s1.symbol, s1.open_interest_usd AS oi_old, s2.open_interest_usd AS oi_new
         FROM snapshots s1
         LEFT JOIN snapshots s2 ON s1.symbol = s2.symbol AND s2.scan_id = ?
         WHERE s1.scan_id = ?
     """
-    params = [scan_old, scan_new]
+    params = [scan_new, scan_old]
     if symbols:
         placeholders = ",".join("?" * len(symbols))
         query += f" AND s1.symbol IN ({placeholders})"
-        params = [scan_old, scan_new] + symbols
+        params = [scan_new, scan_old] + symbols
 
     rows = conn.execute(query, params).fetchall()
     conn.close()
@@ -210,6 +260,61 @@ def get_oi_delta(symbol: str) -> float:
     """Get OI change for a single symbol between last two scans."""
     changes = get_oi_changes([symbol])
     return changes.get(symbol, 0.0)
+
+
+
+# ── DBS support: historical series for z-scores ─────────────
+def get_symbol_series(symbol: str, field: str = "open_interest_usd", limit: int = 50) -> list[float]:
+    """Get a time series of a numeric field for one symbol (oldest → newest)."""
+    conn = sqlite3.connect(str(DB_PATH))
+    rows = conn.execute(
+        f"""
+        SELECT sn.{field}
+        FROM snapshots sn
+        JOIN scans s ON sn.scan_id = s.id
+        WHERE sn.symbol = ?
+        ORDER BY s.scanned_at DESC
+        LIMIT ?
+        """,
+        (symbol, limit)
+    ).fetchall()
+    conn.close()
+    # Fetch newest first, then reverse to the documented oldest→newest order.
+    rows = rows[::-1]
+    values = []
+    for (v,) in rows:
+        if v is not None:
+            try:
+                values.append(float(v))
+            except (TypeError, ValueError):
+                pass
+    return values
+
+
+def get_oi_zscore(symbol: str, current_oi: float, lookback: int = 20) -> float:
+    """Z-score of current OI vs recent history. >1.5 = significant inflow."""
+    series = get_symbol_series(symbol, "open_interest_usd", lookback)
+    if len(series) < 5 or current_oi <= 0:
+        return 0.0
+    import statistics
+    mu = statistics.mean(series)
+    sigma = statistics.stdev(series) if len(series) > 1 else 0.0
+    if sigma <= 0:
+        return 0.0
+    return (current_oi - mu) / sigma
+
+
+def get_lsr_deviation(symbol: str, current_lsr: float, lookback: int = 20) -> float:
+    """Z-score of current LSR vs recent history. < -1 = crowd shorting, > 1 = crowd longing."""
+    series = get_symbol_series(symbol, "ls_ratio", lookback)
+    if len(series) < 5 or current_lsr <= 0:
+        return 0.0
+    import statistics
+    med = statistics.median(series)
+    sigma = statistics.stdev(series) if len(series) > 1 else 0.0
+    if sigma <= 0:
+        return 0.0
+    return (current_lsr - med) / sigma
 
 
 def get_stats():

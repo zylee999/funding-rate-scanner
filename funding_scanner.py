@@ -45,7 +45,7 @@ BINANCE_FUTURES_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_PREMIUM_INDEX = "https://fapi.binance.com/fapi/v1/premiumIndex"
 BINANCE_OPEN_INTEREST = "https://fapi.binance.com/fapi/v1/openInterest"
 BINANCE_TICKER_24HR = "https://fapi.binance.com/fapi/v1/ticker/24hr"
-BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/topLongShortAccountRatio"
+BINANCE_LONG_SHORT = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
 
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 COINPAPRIKA_API = "https://api.coinpaprika.com/v1"
@@ -149,15 +149,16 @@ fetch_binance_24hr_tickers = _retry(_do_fetch_binance_24hr_tickers)
 
 
 def fetch_binance_long_short_ratio(symbol: str, period: str = "5m") -> tuple[str, float]:
-    """Fetch long/short account ratio. Uses API key auth if available (Binance now requires it)."""
+    """Fetch long/short account ratio. Uses API key auth. Rate-limited to avoid 403."""
     try:
         headers = {}
         api_key = os.environ.get("BINANCE_API_KEY", "")
         if api_key:
             headers["X-MBX-APIKEY"] = api_key
+        time.sleep(0.02)
         resp = _get_session().get(
             BINANCE_LONG_SHORT, params={"symbol": symbol, "period": period, "limit": 1},
-            timeout=REQUEST_TIMEOUT, headers=headers
+            timeout=5, headers=headers  # short timeout: don't hang the scan on blocked endpoint
         )
         resp.raise_for_status()
         data = resp.json()
@@ -253,6 +254,43 @@ def fetch_market_caps_coinpaprika(symbols: list[str]) -> dict[str, float]:
 
     return result
 
+
+
+# ── Orderbook Depth ─────────────────────────────────────────
+BINANCE_DEPTH = "https://fapi.binance.com/fapi/v1/depth"
+
+def fetch_orderbook_depth(symbol: str, limit: int = 10) -> dict:
+    """Fetch L10 orderbook and return {bid_depth_0_5pct, ask_depth_0_5pct}.
+    
+    bid_depth_0_5pct = cumulative USD value of bids within 0.5% of best bid.
+    ask_depth_0_5pct = cumulative USD value of asks within 0.5% of best ask.
+    """
+    try:
+        resp = _get_session().get(
+            BINANCE_DEPTH,
+            params={"symbol": symbol, "limit": limit},
+            timeout=REQUEST_TIMEOUT
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        
+        bids = [(float(b[0]), float(b[1])) for b in data.get("bids", [])]
+        asks = [(float(a[0]), float(a[1])) for a in data.get("asks", [])]
+        
+        if not bids or not asks:
+            return {"bid_depth_0_5pct": 0.0, "ask_depth_0_5pct": 0.0}
+        
+        best_bid = bids[0][0]
+        best_ask = asks[0][0]
+        bid_threshold = best_bid * 0.995  # within 0.5%
+        ask_threshold = best_ask * 1.005
+        
+        bid_depth = sum(qty * price for price, qty in bids if price >= bid_threshold)
+        ask_depth = sum(qty * price for price, qty in asks if price <= ask_threshold)
+        
+        return {"bid_depth_0_5pct": round(bid_depth, 2), "ask_depth_0_5pct": round(ask_depth, 2)}
+    except Exception:
+        return {"bid_depth_0_5pct": 0.0, "ask_depth_0_5pct": 0.0}
 
 # ── Core Logic ─────────────────────────────────────────────
 def build_coin_data(

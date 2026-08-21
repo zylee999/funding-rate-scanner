@@ -17,15 +17,17 @@ import aiohttp
 import websockets
 import ssl
 
-# SSL context for environments with cert issues
+# SSL context: keep certificate verification enabled (certifi when available).
 def _create_ssl_context():
-    """Permissive SSL context."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 _ssl_context = _create_ssl_context()
+
+from rate_limiter import get_limiter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -73,6 +75,62 @@ class MarketState:
     async def get_snapshot(self) -> list[dict]:
         async with self._lock:
             return list(self.data.values())
+
+
+    async def update_premium(self, rows: list[dict]):
+        """Update real-time funding/price from premiumIndex REST (one call, all symbols)."""
+        async with self._lock:
+            for item in rows:
+                sym = item.get("symbol", "")
+                if not sym or not sym.endswith("USDT"):
+                    continue  # only USDT perps (exclude COIN-M)
+                entry = self.data.get(sym)
+                if entry is None:
+                    entry = {"symbol": sym}
+                    self.data[sym] = entry
+                entry["mark_price"] = float(item.get("markPrice", 0) or 0)
+                entry["funding_rate"] = float(item.get("lastFundingRate", 0) or 0)
+                entry["funding_rate_pct"] = round(float(item.get("lastFundingRate", 0) or 0) * 100, 4)
+                entry["next_funding_time"] = int(item.get("nextFundingTime", 0) or 0)
+                entry["index_price"] = float(item.get("indexPrice", 0) or 0)
+                entry["updated_at"] = time.time()
+            self.last_update = time.time()
+            self.pair_count = len(self.data)
+
+    async def merge_scan_data(self, rows: list[dict]):
+        """Merge REST scan data into real-time WS state.
+
+        Enriched fields (OI, L/S, MC, volume, depth...) are filled in;
+        real-time funding/price from WS are kept as-is (fresher).
+        """
+        async with self._lock:
+            for row in rows:
+                sym = row.get("symbol", "")
+                if not sym:
+                    continue
+                entry = self.data.get(sym)
+                if entry is None:
+                    entry = {"symbol": sym}
+                    self.data[sym] = entry
+                for k, v in row.items():
+                    if k in ("symbol", "mark_price", "funding_rate", "funding_rate_pct", "next_funding_time", "index_price"):
+                        continue  # keep WS real-time values
+                    entry[k] = v
+            self.last_update = time.time()
+            self.pair_count = len(self.data)
+
+    async def compute_derived(self):
+        """Refresh countdown/APR from real-time next_funding_time."""
+        now_ms = int(time.time() * 1000)
+        async with self._lock:
+            for sym, item in self.data.items():
+                ft = int(item.get("next_funding_time", 0) or 0)
+                cd = max(0, (ft - now_ms) // 1000) if ft > 0 else 0
+                h, m = cd // 3600, (cd % 3600) // 60
+                item["countdown_sec"] = cd
+                item["countdown"] = f"{h}h{m:02d}m" if cd > 0 else "--"
+                item["apr"] = round((item.get("funding_rate") or 0) * 3 * 365 * 100, 1)
+
 
     def mark_connected(self):
         self.is_connected = True
@@ -188,19 +246,21 @@ async def fetch_all_rest(state: MarketState) -> int:
     """Full REST data pull — used when WebSocket is unavailable.
     Returns number of pairs fetched.
     """
-    connector = aiohttp.TCPConnector(limit=30)
     timeout = aiohttp.ClientTimeout(total=60, connect=10)
+    limiter = get_limiter()
 
     async with aiohttp.ClientSession(
         headers={"User-Agent": "Mozilla/5.0 FundingScanner/3.0"},
-        connector=aiohttp.TCPConnector(limit=30, ssl=False),
+        connector=aiohttp.TCPConnector(limit=30, ssl=_ssl_context),
         timeout=timeout,
     ) as session:
 
         # Phase 1: Fetch symbols + premium index + 24hr tickers concurrently
         async def get_json(url, params=None):
             try:
+                await limiter.acquire(weight=1)
                 async with session.get(url, params=params) as resp:
+                    await limiter.update_from_header(dict(resp.headers))
                     if resp.status == 200:
                         return await resp.json()
             except Exception:
@@ -240,10 +300,12 @@ async def fetch_all_rest(state: MarketState) -> int:
         async def fetch_oi(sym):
             async with sem:
                 try:
+                    await limiter.acquire(weight=1)
                     async with session.get(
                         "https://fapi.binance.com/fapi/v1/openInterest",
                         params={"symbol": sym}
                     ) as resp:
+                        await limiter.update_from_header(dict(resp.headers))
                         if resp.status == 200:
                             d = await resp.json()
                             oi_map[sym] = float(d.get("openInterest", 0) or 0)
@@ -295,7 +357,8 @@ async def _enrich_once(state: MarketState):
 
     timeout = aiohttp.ClientTimeout(total=30)
 
-    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, ssl=False), timeout=timeout) as session:
+    limiter = get_limiter()
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, ssl=_ssl_context), timeout=timeout) as session:
         # Fetch open interest for all pairs concurrently
         oi_data = {}
         sem = asyncio.Semaphore(20)
@@ -304,7 +367,9 @@ async def _enrich_once(state: MarketState):
             async with sem:
                 try:
                     url = f"https://fapi.binance.com/fapi/v1/openInterest"
+                    await limiter.acquire(weight=1)
                     async with session.get(url, params={"symbol": sym}) as resp:
+                        await limiter.update_from_header(dict(resp.headers))
                         if resp.status == 200:
                             data = await resp.json()
                             oi_data[sym] = float(data.get("openInterest", 0) or 0)
@@ -316,7 +381,9 @@ async def _enrich_once(state: MarketState):
         # Fetch 24hr tickers
         tickers = {}
         try:
+            await limiter.acquire(weight=1)
             async with session.get("https://fapi.binance.com/fapi/v1/ticker/24hr") as resp:
+                await limiter.update_from_header(dict(resp.headers))
                 if resp.status == 200:
                     data = await resp.json()
                     tickers = {item["symbol"]: item for item in data}
