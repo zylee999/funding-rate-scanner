@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 git fetch origin main
 
 PROTECTED=(
+  "test_autotrade_safety.py"
   "trading_bot/autotrade.py"
   "trading_bot/position_monitor.py"
   "trading_bot/backtest.py"
