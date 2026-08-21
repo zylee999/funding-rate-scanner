@@ -831,11 +831,66 @@ def open_position(symbol, side, nominal_usd, stop_loss_pct, leverage=10, take_pr
     price = float(t["last"])
     amount = calculate_safe_order_amount(ex, sym, side, nominal_usd, price)
 
-    # Market order (reliable execution)
-    order = ex.create_order(sym, "market", side, float(amount))
+    # Limit first, then market fallback; reconcile fills to avoid double sizing.
+    filled_qty = 0.0
+    filled_cost = 0.0
+    try:
+        limit_px = float(ex.price_to_precision(
+            sym, price * (0.999 if side == "buy" else 1.001)))
+        limit_order = ex.create_order(sym, "limit", side, float(amount), limit_px)
+        time.sleep(3)
+        order = ex.fetch_order(limit_order["id"], sym)
+        partial_qty = float(order.get("filled", 0) or 0)
+        partial_cost = float(order.get("cost", 0) or 0) or (
+            partial_qty * float(order.get("average") or price)
+        )
+        filled_qty += partial_qty
+        filled_cost += partial_cost
 
-    exec_price = float(order.get("average", price) or price)
-    cost = float(order.get("cost", 0) or 0)
+        if order["status"] != "closed":
+            ex.cancel_order(limit_order["id"], sym)
+            remaining = float(amount) - filled_qty
+            if remaining > 0:
+                market_order = ex.create_order(sym, "market", side, remaining)
+                market_qty = float(
+                    market_order.get("filled")
+                    or market_order.get("amount")
+                    or remaining
+                )
+                market_cost = float(market_order.get("cost", 0) or 0) or (
+                    market_qty * float(market_order.get("average") or price)
+                )
+                filled_qty += market_qty
+                filled_cost += market_cost
+    except Exception:
+        try:
+            existing_qty = sum(
+                abs(float(p.get("contracts", 0) or 0))
+                for p in ex.fetch_positions([sym])
+            )
+        except Exception:
+            existing_qty = 0.0
+        filled_qty = existing_qty
+        filled_cost = existing_qty * price
+        remaining = float(amount) - filled_qty
+        if remaining > 0:
+            market_order = ex.create_order(sym, "market", side, remaining)
+            market_qty = float(
+                market_order.get("filled")
+                or market_order.get("amount")
+                or remaining
+            )
+            market_cost = float(market_order.get("cost", 0) or 0) or (
+                market_qty * float(market_order.get("average") or price)
+            )
+            filled_qty += market_qty
+            filled_cost += market_cost
+
+    if filled_qty <= 0:
+        raise ValueError(f"Entry produced zero filled quantity for {symbol}")
+
+    exec_price = filled_cost / filled_qty if filled_qty > 0 else price
+    cost = filled_cost
     pos_side = current_position_side(ex, sym)
     protect_side = "sell" if side == "buy" else "buy"
     api_sym = ex.market(sym)["id"]  # e.g. GUAUSDT (no /USDT:USDT for Algo API)
@@ -899,6 +954,7 @@ def open_position(symbol, side, nominal_usd, stop_loss_pct, leverage=10, take_pr
             f"TAKE_PROFIT FAILED for {symbol}, position closed for safety")
 
     return {"symbol": symbol, "side": side, "price": exec_price,
+            "entry_price": exec_price, "quantity": filled_qty,
             "nominal_usd": cost, "stop_loss": sl_price, "take_profit": tp_price,
             "sl_algo_id": sl_algo.get("algoId") if sl_algo else None,
             "tp_algo_id": tp_algo.get("algoId") if tp_algo else None,
