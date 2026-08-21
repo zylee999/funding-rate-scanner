@@ -107,6 +107,77 @@ def test_analyze_opportunity_rejects_invalid_market_data():
     assert skips and "data invalid" in skips[0]
 
 
+def test_analyze_opportunity_trend_mode_bypasses_funding_score(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.5,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "TRENDUSDT",
+        "score": 20,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 1_000_000.0,
+        "volume_24h": 2_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 2.0,
+        "oi_delta": None,
+    }
+
+    opp, skips = autotrade.analyze_opportunity(
+        coin, [], [], 1000.0, 0.01, trend_mode=True
+    )
+
+    assert opp is not None
+    assert opp["mode"] == "trend"
+    assert opp["signal"] == "TREND"
+
+
+def test_analyze_opportunity_trend_mode_rejects_extended_entry(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 105.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "EXTENDEDUSDT",
+        "score": 60,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 1_000_000.0,
+        "volume_24h": 2_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 2.0,
+        "oi_delta": None,
+    }
+
+    opp, skips = autotrade.analyze_opportunity(
+        coin, [], [], 1000.0, 0.01, trend_mode=True
+    )
+
+    assert opp is None
+    assert skips and "extended above EMA50" in skips[0]
+
+
 def test_recalculate_daily_loss_only_counts_realized_pnl(monkeypatch):
     class FakeExchange:
         def fetch_income_history(self, code, limit=200):

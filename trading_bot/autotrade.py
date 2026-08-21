@@ -104,6 +104,16 @@ MAX_NOTIONAL_RATIO = 1.0
 MAX_LEVERAGE = 20
 LIQUIDATION_SAFETY = 0.9
 
+# Trend mode: when BTC/ETH are trending, prefer pullback entries near EMA50
+# instead of funding-rate reversal signals.
+TREND_MODE_ENABLED = True
+TREND_MARKET_SYMBOLS = ("BTCUSDT", "ETHUSDT")
+TREND_ADX_MIN = 25.0
+TREND_ER_MIN = 0.35
+TREND_ENTRY_MAX_ABOVE_EMA = 0.03
+TREND_ATR_SL_MULT = 2.0
+TREND_TP_ATR_MULT = 4.0
+
 FEES_TAKER = 0.0005
 FEES_MAKER = 0.0002
 
@@ -287,6 +297,16 @@ def _atr(ohlcv: list[list], period: int = ATR_PERIOD) -> float:
     return sum(recent) / len(recent)
 
 
+def _efficiency_ratio(ohlcv: list[list], period: int = ATR_PERIOD) -> float:
+    """Kaufman ER: clean trend ≈ 1, noisy market ≈ 0."""
+    if len(ohlcv) < period + 1:
+        return 0.0
+    closes = [float(b[4]) for b in ohlcv][-(period + 1):]
+    net = abs(closes[-1] - closes[0])
+    total = sum(abs(closes[i] - closes[i - 1]) for i in range(1, len(closes)))
+    return net / total if total > 0 else 0.0
+
+
 def _adx(highs: list[float], lows: list[float], closes: list[float], period: int = ATR_PERIOD) -> float:
     n = len(highs)
     if n < period * 2 + 1:
@@ -340,6 +360,7 @@ def fetch_technicals(symbol: str) -> dict:
         ema50 = _ema(closes, EMA_TREND_PERIOD)
         atr = _atr(bars, ATR_PERIOD)
         adx = _adx(highs, lows, closes, ATR_PERIOD)
+        er = _efficiency_ratio(bars, ATR_PERIOD)
         atr_pct = atr / last if last > 0 else 0.0
 
         return {
@@ -348,12 +369,30 @@ def fetch_technicals(symbol: str) -> dict:
             "atr14": atr,
             "atr_pct": atr_pct,
             "adx14": adx,
+            "er": er,
             "price_above_ema50": last > ema50,
             "adx_ok": adx >= ADX_MIN,
         }
     except Exception as e:
         sys.stderr.write(f"[technicals] {symbol} error: {e}\n")
         return {}
+
+
+def market_trend_enabled() -> bool:
+    """Enable trend mode only when all market anchors agree on an uptrend."""
+    if not TREND_MODE_ENABLED:
+        return False
+    for symbol in TREND_MARKET_SYMBOLS:
+        tech = fetch_technicals(symbol)
+        if not tech:
+            return False
+        if not tech["price_above_ema50"]:
+            return False
+        if tech["adx14"] < TREND_ADX_MIN:
+            return False
+        if tech.get("er", 0) < TREND_ER_MIN:
+            return False
+    return True
 
 
 # ── Entry signal ───────────────────────────────────────────────────────────────
@@ -364,6 +403,7 @@ def analyze_opportunity(
     opened_today: list[str],
     balance: float,
     risk_pct: float = 0.01,
+    trend_mode: bool = False,
 ) -> tuple[Optional[dict], list[str]]:
     symbol = coin.get("symbol", "")
     score = float(coin.get("score") or 0)
@@ -395,7 +435,7 @@ def analyze_opportunity(
         and 0 < ls < BLUECHIP_LS
         and abs(funding) <= BLUECHIP_FUNDING
     )
-    if score < MIN_SCORE and not bluechip:
+    if not trend_mode and score < MIN_SCORE and not bluechip:
         return None, [f"score {score:.1f} < {MIN_SCORE} and no bluechip exemption"]
 
     if abs(chg24) > MAX_CHG_24H:
@@ -420,37 +460,55 @@ def analyze_opportunity(
     if not tech.get("price_above_ema50"):
         return None, ["price below EMA50(1h)"]
 
-    # Five-tier signal grading, highest priority first.
-    strong = oi_mc > 0.10 and funding < -0.003 and ls < 1.5
-    moderate = oi_mc > 0.10 and ls > 4 and -5 <= chg24 <= 5
-    weak_bias = score > 55 and oi_mc > 0.05
-    weak_safe = score > 50 and mc > 5_000_000
-
-    if strong:
-        signal, tier, reason = "STRONG", "STRONG", (
-            f"STRONG: OI/MC={oi_mc:.0%} fund={funding:.3%} LS={ls:.2f}"
-        )
-    elif moderate:
-        signal, tier, reason = "MODERATE", "MODERATE", (
-            f"MODERATE: OI/MC={oi_mc:.0%} LS={ls:.2f} chg24={chg24:.1f}%"
-        )
-    elif weak_bias:
-        signal, tier, reason = "WEAK", "WEAK-bias", (
-            f"WEAK-bias: score={score:.1f} OI/MC={oi_mc:.0%}"
-        )
-    elif weak_safe:
-        signal, tier, reason = "WEAK", "WEAK-safe", (
-            f"WEAK-safe: score={score:.1f} MC=${mc:,.0f}"
-        )
-    elif bluechip:
-        signal, tier, reason = "WEAK", "WEAK-bluechip", (
-            f"WEAK-bluechip: vol=${volume:,.0f} LS={ls:.2f} fund={funding:.3%}"
+    if trend_mode:
+        if tech["adx14"] < TREND_ADX_MIN:
+            return None, ["trend mode: ADX below trend threshold"]
+        if tech["er"] < TREND_ER_MIN:
+            return None, ["trend mode: efficiency ratio too low"]
+        above_ema = tech["last_close"] - tech["ema50"]
+        if above_ema > tech["ema50"] * TREND_ENTRY_MAX_ABOVE_EMA:
+            return None, ["trend mode: extended above EMA50"]
+        signal, tier = "TREND", "TREND"
+        reason = (
+            f"TREND: pullback near EMA50 ADX={tech['adx14']:.0f} "
+            f"ER={tech['er']:.2f}"
         )
     else:
-        return None, ["no signal grade matched"]
+        # Five-tier funding signal grading, highest priority first.
+        strong = oi_mc > 0.10 and funding < -0.003 and ls < 1.5
+        moderate = oi_mc > 0.10 and ls > 4 and -5 <= chg24 <= 5
+        weak_bias = score > 55 and oi_mc > 0.05
+        weak_safe = score > 50 and mc > 5_000_000
 
-    sl_pct = max(SL_ATR_MULT * tech["atr_pct"], SL_MIN)
-    tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
+        if strong:
+            signal, tier, reason = "STRONG", "STRONG", (
+                f"STRONG: OI/MC={oi_mc:.0%} fund={funding:.3%} LS={ls:.2f}"
+            )
+        elif moderate:
+            signal, tier, reason = "MODERATE", "MODERATE", (
+                f"MODERATE: OI/MC={oi_mc:.0%} LS={ls:.2f} chg24={chg24:.1f}%"
+            )
+        elif weak_bias:
+            signal, tier, reason = "WEAK", "WEAK-bias", (
+                f"WEAK-bias: score={score:.1f} OI/MC={oi_mc:.0%}"
+            )
+        elif weak_safe:
+            signal, tier, reason = "WEAK", "WEAK-safe", (
+                f"WEAK-safe: score={score:.1f} MC=${mc:,.0f}"
+            )
+        elif bluechip:
+            signal, tier, reason = "WEAK", "WEAK-bluechip", (
+                f"WEAK-bluechip: vol=${volume:,.0f} LS={ls:.2f} fund={funding:.3%}"
+            )
+        else:
+            return None, ["no signal grade matched"]
+
+    if trend_mode:
+        sl_pct = max(TREND_ATR_SL_MULT * tech["atr_pct"], SL_MIN)
+        tp_pct = max(TREND_TP_ATR_MULT * tech["atr_pct"], TP_MIN)
+    else:
+        sl_pct = max(SL_ATR_MULT * tech["atr_pct"], SL_MIN)
+        tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
     notional, margin, leverage = position_params(
         balance, signal, risk_pct, sl_pct
     )
@@ -460,6 +518,7 @@ def analyze_opportunity(
         "direction": "buy",
         "signal": signal,
         "tier": tier,
+        "mode": "trend" if trend_mode else "funding",
         "notional_usd": notional,
         "margin_usd": margin,
         "leverage": leverage,
@@ -835,6 +894,7 @@ def run():
     model_cfg = RISK_MODELS[model]
     positions = get_active_positions()
     coins = get_scanner_top(30)
+    trend_mode = market_trend_enabled()
 
     if not coins:
         print("[autotrade] No scanner data - aborting")
@@ -898,7 +958,12 @@ def run():
     candidates = []
     for coin in coins:
         opp, skips = analyze_opportunity(
-            coin, held, opened_today, balance, model_cfg["risk_pct"]
+            coin,
+            held,
+            opened_today,
+            balance,
+            model_cfg["risk_pct"],
+            trend_mode,
         )
         if opp:
             candidates.append(opp)
@@ -921,7 +986,7 @@ def run():
         return
 
     print(
-        f"[autotrade] OPEN {best['symbol']} LONG [{best['tier']}] "
+        f"[autotrade] OPEN {best['symbol']} LONG [{best['mode']}:{best['tier']}] "
         f"notional=${best['notional_usd']:.0f} margin=${best['margin_usd']:.2f} "
         f"lev={best['leverage']}x SL={best['stop_loss_pct']:.1%} "
         f"TP={best['take_profit_pct']:.1%} | {best['reason']}"
@@ -943,6 +1008,7 @@ def run():
             "symbol": best["symbol"],
             "tier": best["tier"],
             "signal": best["signal"],
+            "mode": best["mode"],
             "notional_usd": best["notional_usd"],
             "margin_usd": best["margin_usd"],
             "leverage": best["leverage"],
