@@ -378,6 +378,11 @@ def analyze_opportunity(
     oi_delta = coin.get("oi_delta")
     skip: list[str] = []
 
+    if coin.get("data_invalid"):
+        return None, [
+            f"data invalid: {coin.get('data_invalid_reason') or 'unknown'}"
+        ]
+
     # Already held / already opened today.
     if symbol in held:
         return None, ["already held"]
@@ -899,6 +904,8 @@ def run():
             candidates.append(opp)
         elif skips:
             sys.stderr.write(f"[skip] {coin.get('symbol', '')} - {', '.join(skips)}\n")
+        else:
+            sys.stderr.write(f"[skip] {coin.get('symbol', '')} - NO_REASON\n")
 
     candidates.sort(key=lambda o: o["score"], reverse=True)
     if not candidates:

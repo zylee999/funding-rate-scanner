@@ -61,6 +61,52 @@ def test_analyze_opportunity_strong_tier_uses_decimal_oi_mc(monkeypatch):
     assert opp["signal"] == "STRONG"
 
 
+def test_analyze_opportunity_weak_safe_is_executable(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 95.0,
+            "last_close": 100.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 30.0,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "SAFEUSDT",
+        "score": 52,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 20_000_000.0,
+        "oi_mc_ratio": 0.03,
+        "ls_ratio": 2.0,
+        "oi_delta": None,
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is not None
+    assert opp["signal"] == "WEAK"
+    assert opp["tier"] == "WEAK-safe"
+
+
+def test_analyze_opportunity_rejects_invalid_market_data():
+    coin = {
+        "symbol": "BADUSDT",
+        "data_invalid": True,
+        "data_invalid_reason": "market cap inconsistent with 24h volume",
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is None
+    assert skips and "data invalid" in skips[0]
+
+
 def test_recalculate_daily_loss_only_counts_realized_pnl(monkeypatch):
     class FakeExchange:
         def fetch_income_history(self, code, limit=200):

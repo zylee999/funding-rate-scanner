@@ -102,7 +102,7 @@ try:
                 pass
 
     # Calculate scores and metrics using shared scoring module
-    from scoring import calculate_score, get_oi_deltas
+    from scoring import calculate_score, get_oi_deltas, validate_market_data
 
     now_ms = int(time.time() * 1000)
     max_vol = max((c.volume_24h for c in coins if c.volume_24h > 0), default=1)
@@ -141,22 +141,28 @@ try:
         except Exception:
             pass
 
-        # Composite score using shared module (v4: returns score, state, dbs)
-        volatility_1h = abs(c.price_change_pct) / 100 / (24 ** 0.5)
-        score, market_state, dbs = calculate_score(
-            funding_rate=c.funding_rate,
-            oi_mc_ratio=c.oi_mc_ratio,
-            ls_ratio=ls_ratio,
-            countdown_sec=countdown_sec,
-            volume_24h=c.volume_24h,
-            max_volume=max_vol,
-            oi_delta=oi_delta,
-            oi_zscore=oi_z,
-            lsr_deviation=lsr_dev,
-            depth_bid=depth_data.get(c.symbol, {}).get("bid_depth_0_5pct", 0),
-            depth_ask=depth_data.get(c.symbol, {}).get("ask_depth_0_5pct", 0),
-            volatility_1h=volatility_1h,
+        data_ok, data_reason = validate_market_data(
+            c.market_cap, c.volume_24h, c.oi_mc_ratio
         )
+        if not data_ok:
+            score, market_state, dbs = 0.0, "N", 0.0
+        else:
+            # Composite score using shared module (v4: returns score, state, dbs)
+            volatility_1h = abs(c.price_change_pct) / 100 / (24 ** 0.5)
+            score, market_state, dbs = calculate_score(
+                funding_rate=c.funding_rate,
+                oi_mc_ratio=c.oi_mc_ratio,
+                ls_ratio=ls_ratio,
+                countdown_sec=countdown_sec,
+                volume_24h=c.volume_24h,
+                max_volume=max_vol,
+                oi_delta=oi_delta,
+                oi_zscore=oi_z,
+                lsr_deviation=lsr_dev,
+                depth_bid=depth_data.get(c.symbol, {}).get("bid_depth_0_5pct", 0),
+                depth_ask=depth_data.get(c.symbol, {}).get("ask_depth_0_5pct", 0),
+                volatility_1h=volatility_1h,
+            )
 
         result.append({
             "symbol": c.symbol, "mark_price": c.mark_price,
@@ -175,6 +181,8 @@ try:
             "score": score,
             "market_state": market_state,
             "dbs": dbs,
+            "data_invalid": not data_ok,
+            "data_invalid_reason": data_reason if not data_ok else None,
             "oi_delta": oi_delta if oi_delta else None,
         })
 
