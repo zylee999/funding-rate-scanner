@@ -68,6 +68,8 @@ RISK_MODELS = {
 }
 
 LEVERAGE_MAP = {"STRONG": 10, "MODERATE": 8, "WEAK": 5}  # conviction-graded leverage 5x-10x
+MAX_LEVERAGE = 20
+LIQUIDATION_SAFETY = 0.9
 MAX_SINGLE_POSITION = 6     # max 6 concurrent positions
 MIN_SCORE = 45           # minimum scanner score to consider
 FR_POS_EXTREME = 0.003   # positive funding extreme required for C-state shorts
@@ -282,6 +284,32 @@ def record_close(symbol, side, realized_pnl, reason, state=None, ex=None):
     })
     save_state(state)
     return state
+
+def recalculate_daily_loss(state):
+    """Recompute today's realized loss from Binance income history."""
+    try:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ex = get_exchange()
+        if not hasattr(ex, "fetch_income_history"):
+            return
+        incomes = retry_call(ex.fetch_income_history, "USDT", limit=200)
+        losses = 0.0
+        for item in incomes:
+            ts = item.get("timestamp")
+            if not ts:
+                continue
+            if datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%Y-%m-%d") != today:
+                continue
+            income_type = item.get("type") or (item.get("info") or {}).get("incomeType")
+            if income_type != "REALIZED_PNL":
+                continue
+            income = float(item.get("income", 0) or 0)
+            if income < 0:
+                losses += abs(income)
+        if losses > 0:
+            state["daily_loss"] = round(losses, 4)
+    except Exception as e:
+        sys.stderr.write(f"[pnl] recalculate_daily_loss: {e}\n")
 
 def reset_daily(s, balance, ex=None):
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -609,6 +637,21 @@ def get_active_positions():
 def get_balance():
     b = retry_call(get_exchange().fetch_balance)
     return b.get("USDT", {}).get("free", 0) or 0
+
+def get_account_equity():
+    """Wallet balance plus unrealized PnL, used for risk sizing and circuit breaker."""
+    b = retry_call(get_exchange().fetch_balance)
+    wallet = float((b.get("USDT") or {}).get("total", 0) or 0)
+    if wallet <= 0:
+        wallet = float((b.get("USDT") or {}).get("free", 0) or 0)
+    try:
+        unreal = sum(
+            float(p.get("unrealizedPnl") or 0)
+            for p in get_active_positions()
+        )
+    except Exception:
+        unreal = 0.0
+    return wallet + unreal
 
 def signed_algo_request(method, path, params):
     """Signed GET/DELETE for Binance Futures Algo Order API."""
@@ -1221,7 +1264,9 @@ def analyze_opportunity(coin, positions, balance, model, state=None):
 
     nominal = calculate_position_size(balance, stop_pct, conviction, positions,
                                       state, model)
-    leverage = get_leverage(conviction)
+    max_lev_from_sl = int(LIQUIDATION_SAFETY / max(stop_pct, 0.001))
+    leverage = min(get_leverage(conviction), max_lev_from_sl, MAX_LEVERAGE)
+    leverage = max(leverage, 1)
     tp_pct = tech.get("take_profit_pct", 0.15)
 
     return {
@@ -1350,8 +1395,9 @@ def check_exit(pos, coins, state, balance, ignore_score_exit=False):
 def run():
     state = load_state()
     ex = get_exchange()
-    balance = get_balance()
+    balance = get_account_equity()
     reset_daily(state, balance, ex)
+    recalculate_daily_loss(state)
     save_state(state)
 
     model, phase = determine_model_and_phase(state, balance)
