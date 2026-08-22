@@ -281,6 +281,8 @@ def test_analyze_opportunity_trend_mode_bypasses_funding_score(monkeypatch):
     assert opp is not None
     assert opp["mode"] == "trend"
     assert opp["signal"] == "TREND"
+    assert opp["use_trailing"] is True
+    assert opp["trailing_percent"] == 0.06
 
 
 def test_analyze_opportunity_trend_mode_rejects_extended_entry(monkeypatch):
