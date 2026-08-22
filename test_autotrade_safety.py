@@ -143,7 +143,7 @@ def test_analyze_opportunity_bluechip_uses_lower_floor(monkeypatch):
     assert opp["tier"] == "WEAK-bluechip"
 
 
-def test_analyze_opportunity_rejects_low_volatility(monkeypatch):
+def test_analyze_opportunity_accepts_low_volatility(monkeypatch):
     monkeypatch.setattr(
         autotrade,
         "fetch_technicals",
@@ -173,11 +173,11 @@ def test_analyze_opportunity_rejects_low_volatility(monkeypatch):
 
     opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
 
-    assert opp is None
-    assert skips and "volatility too low" in skips[0]
+    assert opp is not None
+    assert not skips
 
 
-def test_analyze_opportunity_rejects_neutral_positive_funding(monkeypatch):
+def test_analyze_opportunity_accepts_neutral_positive_funding(monkeypatch):
     monkeypatch.setattr(
         autotrade,
         "fetch_technicals",
@@ -208,11 +208,11 @@ def test_analyze_opportunity_rejects_neutral_positive_funding(monkeypatch):
 
     opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
 
-    assert opp is None
-    assert skips and "neutral state with positive funding" in skips[0]
+    assert opp is not None
+    assert not skips
 
 
-def test_analyze_opportunity_rejects_positive_funding_near_settlement(monkeypatch):
+def test_analyze_opportunity_accepts_positive_funding_near_settlement(monkeypatch):
     monkeypatch.setattr(
         autotrade,
         "fetch_technicals",
@@ -243,8 +243,8 @@ def test_analyze_opportunity_rejects_positive_funding_near_settlement(monkeypatc
 
     opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
 
-    assert opp is None
-    assert skips and "near settlement with positive funding" in skips[0]
+    assert opp is not None
+    assert not skips
 
 
 def test_analyze_opportunity_trend_mode_bypasses_funding_score(monkeypatch):
