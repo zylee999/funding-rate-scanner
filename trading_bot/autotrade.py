@@ -116,6 +116,8 @@ TREND_ER_MIN = 0.35
 TREND_ENTRY_MAX_ABOVE_EMA = 0.03
 TREND_ATR_SL_MULT = 2.0
 TREND_TP_ATR_MULT = 4.0
+TREND_TRAILING_ATR_MULT = 1.5
+TREND_TRAILING_MIN = 0.03
 
 FEES_TAKER = 0.0005
 FEES_MAKER = 0.0002
@@ -512,6 +514,13 @@ def analyze_opportunity(
     else:
         sl_pct = max(SL_ATR_MULT * tech["atr_pct"], SL_MIN)
         tp_pct = max(TP_ATR_MULT * tech["atr_pct"], TP_MIN)
+        trailing_percent = None
+        use_trailing = False
+    if trend_mode:
+        trailing_percent = max(
+            TREND_TRAILING_ATR_MULT * tech["atr_pct"], TREND_TRAILING_MIN
+        )
+        use_trailing = True
     notional, margin, leverage = position_params(
         balance, signal, risk_pct, sl_pct
     )
@@ -527,6 +536,8 @@ def analyze_opportunity(
         "leverage": leverage,
         "stop_loss_pct": sl_pct,
         "take_profit_pct": tp_pct,
+        "use_trailing": use_trailing,
+        "trailing_percent": trailing_percent,
         "score": score,
         "funding": funding,
         "oi_mc": oi_mc,
@@ -655,6 +666,7 @@ def _place_bracket(
     qty: float,
     sl_px: float,
     tp_px: float,
+    trailing_percent: Optional[float] = None,
 ) -> tuple[Optional[dict], Optional[dict]]:
     """
     Place STOP_MARKET + TAKE_PROFIT_MARKET together.
@@ -677,15 +689,26 @@ def _place_bracket(
                 },
             )
             try:
-                tp = ex.create_order(
-                    sym, "take_profit_market", sl_side, qty,
-                    params={
-                        "stopPrice": tp_px,
-                        "reduceOnly": True,
-                        "workingType": "MARK_PRICE",
-                        "priceProtect": True,
-                    },
-                )
+                if trailing_percent is not None:
+                    tp = ex.create_trailing_percent_order(
+                        sym, "market", sl_side, qty,
+                        None, trailing_percent,
+                        params={
+                            "reduceOnly": True,
+                            "workingType": "MARK_PRICE",
+                            "priceProtect": True,
+                        },
+                    )
+                else:
+                    tp = ex.create_order(
+                        sym, "take_profit_market", sl_side, qty,
+                        params={
+                            "stopPrice": tp_px,
+                            "reduceOnly": True,
+                            "workingType": "MARK_PRICE",
+                            "priceProtect": True,
+                        },
+                    )
                 return sl, tp
             except Exception as e:
                 if _is_4130(e):
@@ -710,6 +733,8 @@ def open_position(
     leverage: int,
     stop_loss_pct: float,
     take_profit_pct: float,
+    use_trailing: bool = False,
+    trailing_percent: Optional[float] = None,
 ) -> dict:
     ex = get_exchange()
     sym = to_ccxt_symbol(symbol)
@@ -795,7 +820,12 @@ def open_position(
     tp_px = float(ex.price_to_precision(sym, open_price * (1 + take_profit_pct)))
 
     try:
-        sl_order, tp_order = _place_bracket(ex, sym, filled_qty, sl_px, tp_px)
+        sl_order, tp_order = _place_bracket(
+            ex, sym, filled_qty, sl_px, tp_px,
+            trailing_percent=(
+                trailing_percent if use_trailing else None
+            ),
+        )
         try:
             actual_qty = sum(
                 abs(float(p.get("contracts", 0) or 0))
@@ -1043,6 +1073,8 @@ def run():
             best["leverage"],
             best["stop_loss_pct"],
             best["take_profit_pct"],
+            use_trailing=best.get("use_trailing", False),
+            trailing_percent=best.get("trailing_percent"),
         )
         state["daily_trades"] = state.get("daily_trades", 0) + 1
         opened_today.append(best["symbol"])
