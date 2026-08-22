@@ -796,11 +796,29 @@ def open_position(
 
     try:
         sl_order, tp_order = _place_bracket(ex, sym, filled_qty, sl_px, tp_px)
+        try:
+            actual_qty = sum(
+                abs(float(p.get("contracts", 0) or 0))
+                for p in ex.fetch_positions([sym])
+            )
+        except Exception:
+            actual_qty = filled_qty
+        tolerance = max(filled_qty * 0.01, 1e-8)
+        if abs(actual_qty - filled_qty) > tolerance:
+            raise RuntimeError(
+                f"position quantity mismatch: expected {filled_qty}, actual {actual_qty}"
+            )
     except Exception as e:
         # SL could not be verified: close the entry immediately.
         sys.stderr.write(f"[CRITICAL] SL placement failed for {symbol}: {e} - closing entry\n")
         try:
-            ex.create_order(sym, "market", "sell", filled_qty, params={"reduceOnly": True})
+            positions = ex.fetch_positions([sym])
+            close_qty = sum(
+                abs(float(p.get("contracts", 0) or 0)) for p in positions
+            )
+            if close_qty <= 0:
+                close_qty = filled_qty
+            ex.create_order(sym, "market", "sell", close_qty, params={"reduceOnly": True})
         except Exception as ce:
             sys.stderr.write(f"[CRITICAL] emergency close also failed: {ce}\n")
         raise RuntimeError(f"SL failed for {symbol}: {e}") from e
@@ -949,6 +967,7 @@ def run():
                     "action": "close",
                     "symbol": raw_sym,
                     "reason": reason,
+                    "pnl": rpnl,
                     "realized_pnl": rpnl,
                     "time": datetime.now(timezone.utc).isoformat(),
                 })
