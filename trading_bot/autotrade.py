@@ -985,6 +985,7 @@ def run():
                     "action": "close",
                     "symbol": raw_sym,
                     "reason": reason,
+                    "pnl": rpnl,
                     "realized_pnl": rpnl,
                     "time": datetime.now(timezone.utc).isoformat(),
                 })
