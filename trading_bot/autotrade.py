@@ -83,11 +83,15 @@ LS_MAX = 6.0
 BLUECHIP_VOL = 100_000_000
 BLUECHIP_LS = 4.0
 BLUECHIP_FUNDING = 0.003
+BLUECHIP_MIN_SCORE = 35.0
 
 OI_DIVERGENCE = -0.05
 ADX_MIN = 20
+MIN_ATR_PCT = 0.03
 EMA_TREND_PERIOD = 50
 ATR_PERIOD = 14
+
+SETTLEMENT_GUARD_SEC = 45 * 60
 
 SL_ATR_MULT = 2.0
 SL_MIN = 0.05
@@ -419,6 +423,8 @@ def analyze_opportunity(
         oi_mc = float(coin.get("oi_mc_pct") or 0) / 100
     ls = float(coin.get("ls_ratio") or 0)
     oi_delta = coin.get("oi_delta")
+    market_state = str(coin.get("market_state") or "N")
+    countdown_sec = float(coin.get("countdown_sec") or 0)
     skip: list[str] = []
 
     if coin.get("data_invalid"):
@@ -438,8 +444,11 @@ def analyze_opportunity(
         and 0 < ls < BLUECHIP_LS
         and abs(funding) <= BLUECHIP_FUNDING
     )
-    if not trend_mode and score < MIN_SCORE and not bluechip:
-        return None, [f"score {score:.1f} < {MIN_SCORE} and no bluechip exemption"]
+    if not trend_mode:
+        score_floor = BLUECHIP_MIN_SCORE if bluechip else MIN_SCORE
+        if score < score_floor:
+            label = "bluechip" if bluechip else "normal"
+            return None, [f"score {score:.1f} < {label} floor {score_floor:.0f}"]
 
     if abs(chg24) > MAX_CHG_24H:
         return None, [f"24h extreme move ({chg24:.0f}%)"]
@@ -462,6 +471,15 @@ def analyze_opportunity(
         return None, [f"ADX {tech.get('adx14', 0):.1f} < {ADX_MIN}"]
     if not tech.get("price_above_ema50"):
         return None, ["price below EMA50(1h)"]
+
+    if tech.get("atr_pct", 0) < MIN_ATR_PCT:
+        return None, [f"volatility too low ({tech['atr_pct']:.2%})"]
+
+    if not trend_mode:
+        if funding > 0 and 0 < countdown_sec < SETTLEMENT_GUARD_SEC:
+            return None, ["near settlement with positive funding"]
+        if market_state == "N" and funding > 0:
+            return None, ["neutral state with positive funding"]
 
     if trend_mode:
         if tech["adx14"] < TREND_ADX_MIN:
@@ -796,11 +814,29 @@ def open_position(
 
     try:
         sl_order, tp_order = _place_bracket(ex, sym, filled_qty, sl_px, tp_px)
+        try:
+            actual_qty = sum(
+                abs(float(p.get("contracts", 0) or 0))
+                for p in ex.fetch_positions([sym])
+            )
+        except Exception:
+            actual_qty = filled_qty
+        tolerance = max(filled_qty * 0.01, 1e-8)
+        if abs(actual_qty - filled_qty) > tolerance:
+            raise RuntimeError(
+                f"position quantity mismatch: expected {filled_qty}, actual {actual_qty}"
+            )
     except Exception as e:
         # SL could not be verified: close the entry immediately.
         sys.stderr.write(f"[CRITICAL] SL placement failed for {symbol}: {e} - closing entry\n")
         try:
-            ex.create_order(sym, "market", "sell", filled_qty, params={"reduceOnly": True})
+            positions = ex.fetch_positions([sym])
+            close_qty = sum(
+                abs(float(p.get("contracts", 0) or 0)) for p in positions
+            )
+            if close_qty <= 0:
+                close_qty = filled_qty
+            ex.create_order(sym, "market", "sell", close_qty, params={"reduceOnly": True})
         except Exception as ce:
             sys.stderr.write(f"[CRITICAL] emergency close also failed: {ce}\n")
         raise RuntimeError(f"SL failed for {symbol}: {e}") from e

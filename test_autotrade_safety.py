@@ -53,6 +53,7 @@ def test_analyze_opportunity_strong_tier_uses_decimal_oi_mc(monkeypatch):
         "oi_mc_ratio": 0.15,
         "ls_ratio": 1.0,
         "oi_delta": None,
+        "market_state": "A",
     }
 
     opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
@@ -85,6 +86,7 @@ def test_analyze_opportunity_weak_safe_is_executable(monkeypatch):
         "oi_mc_ratio": 0.03,
         "ls_ratio": 2.0,
         "oi_delta": None,
+        "market_state": "A",
     }
 
     opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
@@ -105,6 +107,144 @@ def test_analyze_opportunity_rejects_invalid_market_data():
 
     assert opp is None
     assert skips and "data invalid" in skips[0]
+
+
+def test_analyze_opportunity_bluechip_uses_lower_floor(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "BLUEUSDT",
+        "score": 36,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 200_000_000.0,
+        "oi_mc_ratio": 0.03,
+        "ls_ratio": 2.0,
+        "oi_delta": None,
+        "market_state": "A",
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is not None
+    assert opp["tier"] == "WEAK-bluechip"
+
+
+def test_analyze_opportunity_rejects_low_volatility(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.0,
+            "atr14": 2.0,
+            "atr_pct": 0.02,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "LOWVOLUSDT",
+        "score": 60,
+        "funding_rate": -0.004,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 20_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 1.0,
+        "oi_delta": None,
+        "market_state": "A",
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is None
+    assert skips and "volatility too low" in skips[0]
+
+
+def test_analyze_opportunity_rejects_neutral_positive_funding(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "NEUTRALUSDT",
+        "score": 60,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 20_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 1.0,
+        "oi_delta": None,
+        "market_state": "N",
+        "countdown_sec": 3600,
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is None
+    assert skips and "neutral state with positive funding" in skips[0]
+
+
+def test_analyze_opportunity_rejects_positive_funding_near_settlement(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "SETTLEUSDT",
+        "score": 60,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 20_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 1.0,
+        "oi_delta": None,
+        "market_state": "A",
+        "countdown_sec": 1000,
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is None
+    assert skips and "near settlement with positive funding" in skips[0]
 
 
 def test_analyze_opportunity_trend_mode_bypasses_funding_score(monkeypatch):
@@ -235,7 +375,7 @@ def test_open_position_uses_partial_fill_quantity(monkeypatch):
             }
 
         def fetch_positions(self, sym=None):
-            return []
+            return [{"contracts": 0.5}]
 
     exchange = FakeExchange()
     monkeypatch.setattr(autotrade, "get_exchange", lambda: exchange)
