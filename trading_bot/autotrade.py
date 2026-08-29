@@ -26,6 +26,11 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tv_filter
 
+if __package__:
+    from . import mcp_verify
+else:
+    import mcp_verify
+
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -77,6 +82,11 @@ MIN_SCORE = 45
 MAX_CHG_24H = 80.0
 MIN_MC = 500_000
 LS_MAX = 6.0
+
+# After the scanner picks candidates, re-check the finalist against live
+# Binance data (MCP first, same-source REST fallback) before opening.
+MCP_VERIFY_ENABLED = True
+MCP_VERIFY_MAX = 5
 
 # Bluechip exemption replaces the score>=45 gate only; every other hard gate
 # still applies.
@@ -544,6 +554,7 @@ def analyze_opportunity(
         "ls_ratio": ls,
         "reason": reason,
         "tech": tech,
+        "scanner_coin": coin,
     }, []
 
 
@@ -1052,7 +1063,26 @@ def run():
         save_state(state)
         return
 
-    best = candidates[0]
+    if MCP_VERIFY_ENABLED:
+        best = None
+        for cand in candidates[:MCP_VERIFY_MAX]:
+            ok_verify, reason_verify, _ = mcp_verify.verify_candidate(
+                cand, cand.get("scanner_coin", {})
+            )
+            if ok_verify:
+                best = cand
+                sys.stderr.write(
+                    f"[mcp] {cand['symbol']} verified: {reason_verify}\n"
+                )
+                break
+            print(f"[autotrade] MCP REJECT {cand['symbol']}: {reason_verify}")
+        if best is None:
+            print("[autotrade] No qualified candidates after MCP verification")
+            save_state(state)
+            return
+    else:
+        best = candidates[0]
+
     ok, reason = validate_trade(state, balance, best["margin_usd"])
     if not ok:
         print(f"[autotrade] REJECT {best['symbol']}: {reason}")

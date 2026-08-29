@@ -129,8 +129,28 @@ def get_symbol_history(symbol: str, limit: int = 100) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def scan_time_to_epoch(raw) -> float:
+    """Parse a ``scans.scanned_at`` ISO timestamp into epoch seconds.
+
+    Returns 0.0 when the timestamp is missing or unparseable. A zero epoch
+    makes the row look maximally old to autotrade's freshness gate, so an
+    unknown snapshot time can never be misread as fresh.
+    """
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(raw)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def get_latest_snapshot() -> list[dict]:
-    """Get the most recent scan results (for the dashboard)."""
+    """Get the most recent scan results (for the dashboard).
+
+    Each row also carries ``scanned_at`` — the batch's REAL scan time from the
+    ``scans`` table — so consumers (e.g. the scan_worker fallback) can judge
+    how old the snapshot actually is instead of stamping it with now.
+    """
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     latest = conn.execute(
@@ -140,8 +160,10 @@ def get_latest_snapshot() -> list[dict]:
         conn.close()
         return []
     rows = conn.execute("""
-        SELECT * FROM snapshots WHERE scan_id = ?
-        ORDER BY score DESC
+        SELECT sn.*, s.scanned_at AS scanned_at FROM snapshots sn
+        JOIN scans s ON sn.scan_id = s.id
+        WHERE sn.scan_id = ?
+        ORDER BY sn.score DESC
     """, (latest["id"],)).fetchall()
     conn.close()
     return [dict(r) for r in rows]

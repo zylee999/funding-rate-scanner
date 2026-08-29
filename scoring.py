@@ -19,6 +19,15 @@ MAX_VOLUME_TO_MC_RATIO = 20.0
 MAX_OI_MC_RATIO = 10.0
 
 
+def _sigmoid(x: float) -> float:
+    """Numerically stable sigmoid; avoids math.exp overflow for large |x|."""
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
 def validate_market_data(
     market_cap: float,
     volume_24h: float,
@@ -55,7 +64,7 @@ def calculate_dbs(
     if dOI == 0:
         term2 = 0.0
     else:
-        sigmoid_oi = 1.0 / (1.0 + math.exp(-dOI))
+        sigmoid_oi = _sigmoid(dOI)
         term2 = 0.3 * (1.0 if F >= 0 else -1.0) * (sigmoid_oi - 0.5)
     term3 = -0.2 * math.tanh(dLSR)
 
