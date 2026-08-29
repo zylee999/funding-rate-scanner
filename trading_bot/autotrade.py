@@ -26,6 +26,11 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tv_filter
 
+if __package__:
+    from . import mcp_verify
+else:
+    import mcp_verify
+
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -77,6 +82,17 @@ MIN_SCORE = 45
 MAX_CHG_24H = 80.0
 MIN_MC = 500_000
 LS_MAX = 6.0
+
+# Reject entry when the scanner data backing a candidate is older than this
+# many minutes. The scanner stamps each row with ``scanned_at`` (epoch seconds)
+# on every full scan (~15-30 min cycle); a value comfortably above one cycle
+# means the scanner is stale/stuck and must not drive a real order.
+SCAN_MAX_AGE_MIN = float(os.environ.get("AUTOTRADE_SCAN_MAX_AGE_MIN", "30"))
+
+# After the scanner picks candidates, re-check the finalist against live
+# Binance data (MCP first, same-source REST fallback) before opening.
+MCP_VERIFY_ENABLED = True
+MCP_VERIFY_MAX = 5
 
 # Bluechip exemption replaces the score>=45 gate only; every other hard gate
 # still applies.
@@ -402,6 +418,29 @@ def market_trend_enabled() -> bool:
 
 # ── Entry signal ───────────────────────────────────────────────────────────────
 
+def scan_freshness_reason(coin: dict, now: Optional[float] = None) -> Optional[str]:
+    """Return a reason string if ``coin`` is backed by stale scan data, else None.
+
+    The scanner stamps each row with ``scanned_at`` (epoch seconds). Rows
+    without that field (legacy/pre-scan_worker-v5) cannot be proven stale, so
+    they are allowed through; production rows always carry the timestamp.
+    """
+    ts = coin.get("scanned_at")
+    if not ts:
+        return None
+    try:
+        age_sec = (now if now is not None else time.time()) - float(ts)
+    except (TypeError, ValueError):
+        return None
+    max_age_sec = SCAN_MAX_AGE_MIN * 60.0
+    if age_sec > max_age_sec:
+        return (
+            f"stale scan data: {age_sec:.0f}s old > "
+            f"{SCAN_MAX_AGE_MIN:.0f}min threshold"
+        )
+    return None
+
+
 def analyze_opportunity(
     coin: dict,
     held: list[str],
@@ -427,6 +466,10 @@ def analyze_opportunity(
         return None, [
             f"data invalid: {coin.get('data_invalid_reason') or 'unknown'}"
         ]
+
+    stale = scan_freshness_reason(coin)
+    if stale:
+        return None, [stale]
 
     # Already held / already opened today.
     if symbol in held:
@@ -544,6 +587,7 @@ def analyze_opportunity(
         "ls_ratio": ls,
         "reason": reason,
         "tech": tech,
+        "scanner_coin": coin,
     }, []
 
 
@@ -727,6 +771,53 @@ def _place_bracket(
     raise RuntimeError(f"SL/TP placement failed after residual retry: {last_err}")
 
 
+def _find_order_by_client_id(
+    ex: ccxt.Exchange, sym: str, client_id: str
+) -> Optional[dict]:
+    """Return the order placed under ``client_id``, or None if not found.
+
+    Used for entry-order idempotency: after a network error/timeout on
+    ``create_order``, the order may still have reached the exchange. We look it
+    up by ``clientOrderId`` before falling back to any new market order so a
+    retry can never double-fill.
+    """
+    for method_name in ("fetch_open_orders", "fetch_closed_orders", "fetch_orders"):
+        method = getattr(ex, method_name, None)
+        if method is None:
+            continue
+        try:
+            orders = method(sym)
+        except Exception:
+            continue
+        for o in orders or []:
+            info = o.get("info", {}) or {}
+            oid = info.get("clientOrderId") or o.get("clientOrderId")
+            if oid == client_id:
+                return o
+    return None
+
+
+def _protection_covered_qty(orders, fallback_qty: float) -> float:
+    """Sum the notional/qty covered by protective (SL/TP/trailing) orders.
+
+    Orders that report no quantity (some ccxt responses omit it) are assumed to
+    cover ``fallback_qty`` — the size each bracket leg was requested for — so a
+    missing field never triggers a false fail-safe close.
+    """
+    covered = 0.0
+    for o in orders:
+        if not o:
+            continue
+        qty = o.get("amount")
+        if qty is None:
+            qty = o.get("filled")
+        if qty is None:
+            covered += fallback_qty
+        else:
+            covered += abs(float(qty))
+    return covered
+
+
 def open_position(
     symbol: str,
     notional_usd: float,
@@ -754,60 +845,68 @@ def open_position(
     if qty <= 0:
         raise ValueError(f"Computed quantity is zero for {symbol} notional={notional_usd}")
 
-    # Entry: limit then market fallback, reconciling fills to avoid double sizing.
+    # Entry: limit then market fallback. A stable clientOrderId makes the entry
+    # idempotent — if create_order times out after the order already reached the
+    # exchange, we reconcile by clientOrderId and only ever buy the unfilled
+    # remainder, so a retry can never double-fill.
+    client_id = f"autotrade-{symbol}-{int(time.time() * 1000)}"
     filled_qty = 0.0
     filled_cost = 0.0
+
+    def _record_fill(order: dict):
+        nonlocal filled_qty, filled_cost
+        fq = float(order.get("filled") or order.get("amount") or 0)
+        fc = float(order.get("cost") or 0) or (
+            fq * float(order.get("average") or price)
+        )
+        filled_qty += fq
+        filled_cost += fc
+
     try:
         limit_px = float(ex.price_to_precision(sym, price * 0.999))
-        limit_order = ex.create_order(sym, "limit", "buy", qty, limit_px)
+        limit_order = ex.create_order(
+            sym, "limit", "buy", qty, limit_px,
+            params={"newClientOrderId": client_id},
+        )
         time.sleep(3)
         order = ex.fetch_order(limit_order["id"], sym)
-        partial_qty = float(order.get("filled", 0) or 0)
-        partial_cost = float(order.get("cost", 0) or 0) or (
-            partial_qty * float(order.get("average") or price)
-        )
-        filled_qty += partial_qty
-        filled_cost += partial_cost
+        _record_fill(order)
 
         if order["status"] != "closed":
             ex.cancel_order(limit_order["id"], sym)
             remaining = qty - filled_qty
             if remaining > 0:
-                market_order = ex.create_order(sym, "market", "buy", remaining)
-                market_qty = float(
-                    market_order.get("filled")
-                    or market_order.get("amount")
-                    or remaining
+                _record_fill(ex.create_order(sym, "market", "buy", remaining))
+    except Exception as e:
+        sys.stderr.write(
+            f"[open] entry order raised ({e}); reconciling via clientOrderId\n"
+        )
+        existing = _find_order_by_client_id(ex, sym, client_id)
+        if existing is not None:
+            _record_fill(existing)
+            if existing.get("status") != "closed":
+                try:
+                    ex.cancel_order(existing["id"], sym)
+                except Exception:
+                    pass
+                remaining = qty - filled_qty
+                if remaining > 0:
+                    _record_fill(ex.create_order(sym, "market", "buy", remaining))
+        else:
+            # Legacy safety net: no clientOrderId record found, reconcile
+            # against the actual position before any fallback market order.
+            try:
+                existing_qty = sum(
+                    abs(float(p.get("contracts", 0) or 0))
+                    for p in ex.fetch_positions([sym])
                 )
-                market_cost = float(market_order.get("cost", 0) or 0) or (
-                    market_qty * float(market_order.get("average") or price)
-                )
-                filled_qty += market_qty
-                filled_cost += market_cost
-    except Exception:
-        # Reconcile against the exchange before any fallback market order.
-        try:
-            existing_qty = sum(
-                abs(float(p.get("contracts", 0) or 0))
-                for p in ex.fetch_positions([sym])
-            )
-        except Exception:
-            existing_qty = 0.0
-        filled_qty = existing_qty
-        filled_cost = existing_qty * price
-        remaining = qty - filled_qty
-        if remaining > 0:
-            market_order = ex.create_order(sym, "market", "buy", remaining)
-            market_qty = float(
-                market_order.get("filled")
-                or market_order.get("amount")
-                or remaining
-            )
-            market_cost = float(market_order.get("cost", 0) or 0) or (
-                market_qty * float(market_order.get("average") or price)
-            )
-            filled_qty += market_qty
-            filled_cost += market_cost
+            except Exception:
+                existing_qty = 0.0
+            filled_qty = existing_qty
+            filled_cost = existing_qty * price
+            remaining = qty - filled_qty
+            if remaining > 0:
+                _record_fill(ex.create_order(sym, "market", "buy", remaining))
 
     if filled_qty <= 0:
         raise ValueError(f"Entry produced zero filled quantity for {symbol}")
@@ -826,6 +925,14 @@ def open_position(
                 trailing_percent if use_trailing else None
             ),
         )
+        # Fail-safe: protective orders must cover the whole position. A short
+        # SL/TP (e.g. partially placed bracket) would leave the position
+        # exposed; close it instead of holding an unprotected position.
+        protected_qty = _protection_covered_qty([sl_order, tp_order], filled_qty)
+        if protected_qty + 1e-9 < filled_qty:
+            raise RuntimeError(
+                f"protection coverage {protected_qty} < position {filled_qty}"
+            )
         try:
             actual_qty = sum(
                 abs(float(p.get("contracts", 0) or 0))
@@ -1052,7 +1159,26 @@ def run():
         save_state(state)
         return
 
-    best = candidates[0]
+    if MCP_VERIFY_ENABLED:
+        best = None
+        for cand in candidates[:MCP_VERIFY_MAX]:
+            ok_verify, reason_verify, _ = mcp_verify.verify_candidate(
+                cand, cand.get("scanner_coin", {})
+            )
+            if ok_verify:
+                best = cand
+                sys.stderr.write(
+                    f"[mcp] {cand['symbol']} verified: {reason_verify}\n"
+                )
+                break
+            print(f"[autotrade] MCP REJECT {cand['symbol']}: {reason_verify}")
+        if best is None:
+            print("[autotrade] No qualified candidates after MCP verification")
+            save_state(state)
+            return
+    else:
+        best = candidates[0]
+
     ok, reason = validate_trade(state, balance, best["margin_usd"])
     if not ok:
         print(f"[autotrade] REJECT {best['symbol']}: {reason}")

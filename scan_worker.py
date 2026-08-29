@@ -184,6 +184,7 @@ try:
             "data_invalid": not data_ok,
             "data_invalid_reason": data_reason if not data_ok else None,
             "oi_delta": oi_delta if oi_delta else None,
+            "scanned_at": round(time.time(), 3),
         })
 
     # Sort by score descending
@@ -239,6 +240,12 @@ except Exception as e:
                     "market_state": r.get("market_state", "N"),
                     "dbs": r.get("dbs", 0.0),
                     "oi_delta": None,
+                    # Use the snapshot's REAL scan time (from scans.scanned_at).
+                    # Re-stamping with time.time() would launder an old DB
+                    # snapshot into "fresh" and bypass the autotrade freshness
+                    # gate; a missing/unparseable time becomes 0.0 (epoch 0),
+                    # which the gate treats as maximally stale.
+                    "scanned_at": history.scan_time_to_epoch(r.get("scanned_at")),
                 })
             print(json.dumps(rows))
         else:

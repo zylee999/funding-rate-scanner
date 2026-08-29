@@ -1,4 +1,7 @@
+import time
 from datetime import datetime, timezone
+
+import pytest
 
 from trading_bot import autotrade
 
@@ -392,3 +395,271 @@ def test_open_position_uses_partial_fill_quantity(monkeypatch):
 
     assert result["quantity"] == 0.5
     assert "market" not in exchange.orders
+
+
+# ── P0-2: stale scan data must block entry ────────────────────────────────────
+
+
+def test_analyze_opportunity_rejects_stale_scan_data(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 95.0,
+            "last_close": 100.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 30.0,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "STALEUSDT",
+        "score": 60,
+        "funding_rate": -0.004,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 200_000_000.0,
+        "oi_mc_ratio": 0.15,
+        "ls_ratio": 1.0,
+        "oi_delta": None,
+        "market_state": "A",
+        "scanned_at": time.time() - 3600,  # 1 hour old
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is None
+    assert skips and "stale scan data" in skips[0]
+
+
+def test_analyze_opportunity_accepts_fresh_scan_data(monkeypatch):
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 95.0,
+            "last_close": 100.0,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 30.0,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "FRESHUSDT",
+        "score": 60,
+        "funding_rate": -0.004,
+        "price_change_pct": 1.0,
+        "market_cap": 10_000_000.0,
+        "volume_24h": 200_000_000.0,
+        "oi_mc_ratio": 0.15,
+        "ls_ratio": 1.0,
+        "oi_delta": None,
+        "market_state": "A",
+        "scanned_at": time.time(),
+    }
+
+    opp, skips = autotrade.analyze_opportunity(coin, [], [], 1000.0, 0.01)
+
+    assert opp is not None
+    assert not skips
+
+
+def test_stale_scan_data_rejected_in_trend_mode_too(monkeypatch):
+    # The freshness gate sits before signal grading, so it also blocks the
+    # trend-mode entry path (which otherwise bypasses the funding score gate).
+    monkeypatch.setattr(
+        autotrade,
+        "fetch_technicals",
+        lambda symbol: {
+            "ema50": 100.0,
+            "last_close": 101.5,
+            "atr14": 4.0,
+            "atr_pct": 0.04,
+            "adx14": 28.0,
+            "er": 0.6,
+            "price_above_ema50": True,
+            "adx_ok": True,
+        },
+    )
+    coin = {
+        "symbol": "STALETRENDUSDT",
+        "score": 20,
+        "funding_rate": 0.001,
+        "price_change_pct": 1.0,
+        "market_cap": 1_000_000.0,
+        "volume_24h": 2_000_000.0,
+        "oi_mc_ratio": 0.1,
+        "ls_ratio": 2.0,
+        "oi_delta": None,
+        "scanned_at": time.time() - 7200,  # 2 hours old
+    }
+
+    opp, skips = autotrade.analyze_opportunity(
+        coin, [], [], 1000.0, 0.01, trend_mode=True
+    )
+
+    assert opp is None
+    assert skips and "stale scan data" in skips[0]
+
+
+def test_scan_freshness_reason_respects_configured_threshold(monkeypatch):
+    monkeypatch.setattr(autotrade, "SCAN_MAX_AGE_MIN", 5)
+    now = 1_000_000.0
+
+    assert (
+        autotrade.scan_freshness_reason({"scanned_at": now - 100}, now=now)
+        is None
+    )
+    assert "stale" in autotrade.scan_freshness_reason(
+        {"scanned_at": now - 1000}, now=now
+    )
+    # Missing timestamp (legacy row) cannot be proven stale, so it is allowed.
+    assert autotrade.scan_freshness_reason({}, now=now) is None
+
+
+# ── P0-3: protection order coverage must be >= position ────────────────────────
+
+
+def test_protection_covered_qty_exact_equal():
+    # SL covers exactly the position; TP failed (None).
+    covered = autotrade._protection_covered_qty(
+        [{"amount": 0.5}, None], fallback_qty=0.5
+    )
+    assert covered == 0.5
+
+
+def test_protection_covered_qty_less_than_position():
+    covered = autotrade._protection_covered_qty(
+        [{"amount": 0.3}], fallback_qty=0.5
+    )
+    assert covered < 0.5
+
+
+def test_protection_covered_qty_sums_multiple_orders():
+    covered = autotrade._protection_covered_qty(
+        [{"amount": 0.3}, {"amount": 0.2}], fallback_qty=0.5
+    )
+    assert covered == 0.5
+
+
+def test_open_position_failsafe_closes_when_protection_under_covers(monkeypatch):
+    class FakeExchange:
+        def __init__(self):
+            self.orders = []
+
+        def set_leverage(self, *a, **k):
+            return None
+
+        def fetch_ticker(self, sym):
+            return {"last": 100.0, "close": 100.0}
+
+        def price_to_precision(self, sym, p):
+            return round(p, 8)
+
+        def amount_to_precision(self, sym, q):
+            return 1.0
+
+        def create_order(self, sym, kind, side, qty, price=None, params=None):
+            self.orders.append((kind, params))
+            if kind == "limit":
+                return {
+                    "id": "L1",
+                    "status": "closed",
+                    "filled": 1.0,
+                    "average": 100.0,
+                    "cost": 100.0,
+                }
+            if kind == "stop_market":
+                # Under-covered SL: only 0.3 of the 1.0 position.
+                return {"id": "SL1", "status": "closed", "amount": 0.3}
+            if kind == "take_profit_market":
+                raise Exception("TP placement failed")
+            return {"id": kind, "status": "closed", "amount": qty}
+
+        def fetch_order(self, oid, sym):
+            return {
+                "id": oid,
+                "status": "closed",
+                "filled": 1.0,
+                "average": 100.0,
+                "cost": 100.0,
+            }
+
+        def fetch_positions(self, sym=None):
+            return [{"contracts": 1.0}]
+
+    exchange = FakeExchange()
+    monkeypatch.setattr(autotrade, "get_exchange", lambda: exchange)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        autotrade.open_position("TESTUSDT", 100.0, 10, 0.08, 0.16)
+
+    assert "protection coverage" in str(excinfo.value)
+    # Fail-safe: a reduceOnly market sell was emitted to close the entry.
+    market_sells = [p for k, p in exchange.orders if k == "market"]
+    assert market_sells, "fail-safe market close not emitted"
+    assert market_sells[-1] == {"reduceOnly": True}
+
+
+# ── P0-4: entry retry after timeout must not double-order ──────────────────────
+
+
+def test_open_position_idempotent_on_entry_timeout(monkeypatch):
+    class TimeoutExchange:
+        def __init__(self):
+            self.sent_orders = []  # orders that actually reached the exchange
+            self.buy_market_orders = 0
+            self.client_id = None
+
+        def set_leverage(self, *a, **k):
+            return None
+
+        def fetch_ticker(self, sym):
+            return {"last": 100.0, "close": 100.0}
+
+        def price_to_precision(self, sym, p):
+            return round(p, 8)
+
+        def amount_to_precision(self, sym, q):
+            return 1.0
+
+        def create_order(self, sym, kind, side, qty, price=None, params=None):
+            if kind == "limit":
+                # Simulate: the order reaches the exchange and fills, but the
+                # client times out before it sees the response.
+                self.client_id = (params or {}).get("newClientOrderId")
+                order = {
+                    "id": "ENTRY1",
+                    "status": "closed",
+                    "filled": 1.0,
+                    "average": 100.0,
+                    "cost": 100.0,
+                    "info": {"clientOrderId": self.client_id},
+                }
+                self.sent_orders.append(order)
+                raise Exception("network timeout after submit")
+            if kind == "market" and side == "buy":
+                self.buy_market_orders += 1
+            return {"id": kind, "status": "closed", "amount": qty}
+
+        def fetch_open_orders(self, sym):
+            return []
+
+        def fetch_closed_orders(self, sym):
+            return self.sent_orders
+
+        def fetch_positions(self, sym=None):
+            return [{"contracts": 1.0}]
+
+    exchange = TimeoutExchange()
+    monkeypatch.setattr(autotrade, "get_exchange", lambda: exchange)
+
+    result = autotrade.open_position("TESTUSDT", 100.0, 10, 0.08, 0.16)
+
+    assert result["quantity"] == 1.0
+    assert exchange.buy_market_orders == 0
+    assert len(exchange.sent_orders) == 1  # only the original entry reached the exchange

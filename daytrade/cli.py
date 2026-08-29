@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from datetime import datetime, timezone
 
 from .backtest import load_regime_series, simulate, summarize
 from .config import (
@@ -35,11 +36,29 @@ def cmd_backtest(args):
 
     conn = init_db()
     all_trades = []
+    total_bars = 0
+    window_start_ms = None
+    window_end_ms = None
     for symbol in symbols:
         bars = load(conn, symbol, "5m")
+        if args.days is not None:
+            now_ms = int(time.time() * 1000)
+            cutoff = now_ms - args.days * 24 * 3600 * 1000
+            bars = [b for b in bars if b.ts >= cutoff]
         if not bars:
             print(f"{symbol}: no stored klines")
             continue
+        total_bars += len(bars)
+        window_start_ms = (
+            min(window_start_ms, bars[0].ts)
+            if window_start_ms is not None
+            else bars[0].ts
+        )
+        window_end_ms = (
+            max(window_end_ms, bars[-1].ts)
+            if window_end_ms is not None
+            else bars[-1].ts
+        )
         regime = load_regime_series(symbol)
         trades, equity = simulate(symbol, bars, regime, cfg, scfg, cost)
         stats = summarize(trades, equity)
@@ -51,6 +70,27 @@ def cmd_backtest(args):
             f"DD {stats['max_drawdown']:.4f}"
         )
     conn.close()
+
+    if window_start_ms is not None:
+        start_s = datetime.fromtimestamp(
+            window_start_ms / 1000, timezone.utc
+        ).isoformat()
+        end_s = datetime.fromtimestamp(
+            window_end_ms / 1000, timezone.utc
+        ).isoformat()
+        print(
+            f"window: {start_s} -> {end_s} | bars={total_bars} "
+            f"| symbols={len(symbols)}"
+        )
+    agg_equity = [0.0]
+    for t in sorted(all_trades, key=lambda t: t["exit_ts"]):
+        agg_equity.append(agg_equity[-1] + t["pnl"])
+    agg = summarize(all_trades, agg_equity)
+    print(
+        f"AGGREGATE: {agg['trades']} trades, win {agg['win_rate']:.0%}, "
+        f"net {agg['net_pnl']:.4f}, PF {agg['profit_factor']:.2f}, "
+        f"DD {agg['max_drawdown']:.4f}"
+    )
 
 
 def cmd_paper(args):
@@ -95,6 +135,12 @@ def main(argv=None):
 
     p_backtest = sub.add_parser("backtest", help="replay stored klines against snapshots")
     p_backtest.add_argument("--symbols")
+    p_backtest.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="restrict to the last N days of stored klines (omit for full window)",
+    )
     p_backtest.set_defaults(func=cmd_backtest)
 
     p_paper = sub.add_parser("paper", help="run one paper-trading pass")
