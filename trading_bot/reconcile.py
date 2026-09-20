@@ -38,6 +38,7 @@ def main():
         bucket = ts // 2000 * 2000
         realized[(sym, bucket)] += float(row.get("income") or 0)
 
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     added = 0
     for (sym, ts), pnl in sorted(realized.items(), key=lambda kv: kv[0][1]):
         latest_open = None
@@ -82,6 +83,12 @@ def main():
             state["daily_loss"] = state.get("daily_loss", 0.0) + abs(pnl)
         else:
             state["consecutive_losses"] = 0
+
+        # Same-day basis: only today's (UTC) exchange closes enter the
+        # closed_today cooldown, matching autotrade's reset_daily semantics.
+        close_day = iso_ts(ts)[:10]
+        if close_day == today_utc:
+            autotrade.mark_closed_today(state, sym + "USDT", day=close_day)
         added += 1
 
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
