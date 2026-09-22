@@ -259,9 +259,18 @@ MAX_LEVERAGE_BY_CLASS = _parse_class_map(
 # positions never consume class slots. Crypto default = the bot cap
 # (MAX_POSITIONS); the hard TOTAL_POSITION_LIMIT on ALL live positions still
 # applies on top in run() Step 3.
+# TradFi per-class caps raised 1 -> 4 (2026-09-22). Rationale: a portfolio-level
+# study (skills/tradfi-strategy-audit/scripts/portfolio_test.py) found the 1-slot
+# cap to be the single largest drag on risk-adjusted return: Sharpe 0.53 -> 0.82
+# and CAGR +5.73% -> +16.68% at 4 slots/class. MAX_POSITIONS=4 still caps TOTAL
+# bot slots, so this only removes the extra per-class restriction. Max drawdown
+# goes -24.9% -> -41.7%; note drawdown already jumps at 2 slots (-41.0%), so
+# 2/3/4 slots are near-identical on drawdown while Sharpe keeps improving.
+# Paper slots have no separate global cap, so paper TradFi can now reach
+# 4 + 4 = 8 concurrent positions (~ the "4/8" study row, Sharpe 0.73).
 MAX_POSITIONS_PER_CLASS = _parse_class_map(
     os.environ.get("MAX_POSITIONS_PER_CLASS", ""),
-    {"加密": MAX_POSITIONS, "美股": 1, "商品": 1},
+    {"加密": MAX_POSITIONS, "美股": 4, "商品": 4},
 )
 RISK_PCT_MULT_BY_CLASS = _parse_class_map(
     os.environ.get("RISK_PCT_MULT_BY_CLASS", ""), {"美股": 0.5, "商品": 1.0}
