@@ -273,6 +273,31 @@ RISK_PCT_MULT_BY_CLASS = _parse_class_map(
 BAND_HALF_BY_CLASS = {"美股": 0.03, "商品": 0.02}
 SL_BAND_MARGIN = 0.005
 TP_ONLY_MIN_SL = 0.02
+
+# ── TradFi 退出规则（2026-09-22，阶段1 A 方案）─────────────────────────────────
+# 实证依据（详见 skill tradfi-strategy-audit）：
+#   纸面 24/24 笔全部由 ``paper score decay`` 平仓、**0 笔触及 SL/TP**；
+#   中位持仓仅 **2.0h**，而同一参数需 **26.8h** 才能走完 —— 8045 样本回测：
+#   持有 2h 期望 **-0.0963%/笔**，持有 48h 期望 **+0.1219%/笔**
+#   ⇒ score decay 退出把正期望截断成了负期望。
+#   根因：``scoring.py`` 的 score 是**资金费率套利分**（|funding| 权重 0.40），
+#   而 TradFi 的 funding 结构性 ≈0（美股权重已降到 0.15）→ score 与「这笔交易
+#   是否在赚钱」无关，用它当退出条件等于随机退出；且入场有 trend 豁免、
+#   退出没有（不对称）。
+# 处置：TradFi（非加密）不再用 score decay 退出，改为「交易所 SL/TP + 时间上限」。
+#   **加密路径零变化** —— 加密 50 笔实盘里只有 22% 走 score 退出、36 笔真的
+#   走到了交易所 TP/SL，该机制对加密是有效的，不动它。
+TRADFI_CLASSES = {"美股", "商品"}
+# 显式开关，默认 off。打开可恢复 TradFi 的 score decay 退出（无需改代码回滚）。
+TRADFI_SCORE_EXIT = (
+    os.environ.get("AUTOTRADE_TRADFI_SCORE_EXIT", "off").strip().lower() == "on"
+)
+# 时间上限（小时）：既不触 SL 也不触 TP 时，到点按市价平的兜底。
+# 实测 24h 期望 -0.2074% 差于 48h 的 +0.1219% → 取 48，**不要缩短**。
+# 0 或负数 = 关闭时间上限。
+TRADFI_MAX_HOLD_HOURS = float(
+    os.environ.get("AUTOTRADE_TRADFI_MAX_HOLD_HOURS", "48")
+)
 # Paper mode applies ONLY to TradFi candidates; crypto always takes the real
 # order path. Paper open/close state lives in paper_state.json — never in
 # state.json's trade_log — so reconcile.py/position_monitor stay untouched.
@@ -1421,8 +1446,54 @@ def _analyze_opportunity(
 
 # ── Exit logic ─────────────────────────────────────────────────────────────────
 
-def check_exit(pos: dict, coins: list[dict]) -> tuple[bool, str]:
-    """Long-only exit rules: ATR TP fallback, -8% emergency, extreme funding."""
+def _class_from_feed(coins: list[dict], raw_sym: str) -> str:
+    """从扫描器 feed 反查 symbol 的 asset_class。
+
+    不在 feed 里（例如已掉出 top-N）→ 返回 ``"加密"``：这是**保守**选择，
+    让该仓位维持加密原有的退出语义，不因 feed 缺失而误用 TradFi 规则。
+    """
+    for c in coins or []:
+        if c.get("symbol") == raw_sym:
+            return c.get("asset_class") or "加密"
+    return "加密"
+
+
+def _open_record_time_ms(state: Optional[dict], raw_sym: str) -> Optional[float]:
+    """``state.trade_log`` 中该 symbol **最近一条 open 记录**的毫秒时间戳。
+
+    用于 TradFi 时间上限。找不到记录（手工仓、或被轮转掉）→ None
+    （此时不施加时间上限，宁可漏平也不误判）。
+    """
+    if not state:
+        return None
+    for e in reversed(state.get("trade_log", []) or []):
+        if e.get("action") != "open":
+            continue
+        if to_binance_symbol(str(e.get("symbol", ""))) != raw_sym:
+            continue
+        t = e.get("time")
+        if not t:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(t).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp() * 1000
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def check_exit(
+    pos: dict, coins: list[dict], state: Optional[dict] = None
+) -> tuple[bool, str]:
+    """Long-only exit rules: -8% emergency, fixed TP, extreme funding, TradFi 时间上限.
+
+    2026-09-22（阶段1 A 方案）：TradFi（美股/商品）新增 ``TRADFI_MAX_HOLD_HOURS``
+    时间上限 —— 因 TradFi 已移除 score 退出，需要一个「既不触 SL 也不触 TP」时的
+    兜底平仓条件。**加密不加时间上限**（加密的 score 退出机制本身有效，且加密
+    实盘 50 笔里 36 笔真的走到了交易所 TP/SL，不能动）。
+    """
     sym = to_binance_symbol(pos.get("symbol", ""))
     entry = float(pos.get("entryPrice", 0) or 0)
     pnl_pct = 0.0
@@ -1447,6 +1518,17 @@ def check_exit(pos: dict, coins: list[dict]) -> tuple[bool, str]:
     # Long only: positive funding above 1% means we are paying too much.
     if funding_now > EXTREME_FUNDING_EXIT:
         return True, f"extreme funding {funding_now:.2%} - exit before settlement"
+
+    # TradFi 时间上限（2026-09-22）。加密不进入此分支。
+    if TRADFI_MAX_HOLD_HOURS > 0 and _class_from_feed(coins, sym) in TRADFI_CLASSES:
+        opened_ms = _open_record_time_ms(state, sym)
+        if opened_ms:
+            held_h = (time.time() * 1000 - opened_ms) / 3_600_000.0
+            if held_h >= TRADFI_MAX_HOLD_HOURS:
+                return True, (
+                    f"tradfi time limit {held_h:.1f}h >= "
+                    f"{TRADFI_MAX_HOLD_HOURS:.0f}h"
+                )
 
     return False, ""
 
@@ -2028,7 +2110,16 @@ def _paper_open(opp: dict, model: str, phase: int) -> dict:
 def _paper_exit_reason(
     pos: dict, mark: float, funding_now: float, score_now: Optional[float]
 ) -> Optional[str]:
-    """Simulated exit: SL / TP / emergency / extreme funding / score decay."""
+    """Simulated exit: SL / TP / emergency / extreme funding / TradFi 时间上限 / score decay.
+
+    2026-09-22（阶段1 A 方案）：**TradFi（美股/商品）不再用 score decay 退出。**
+    实证：纸面 24/24 笔全部由 score decay 平仓、0 笔触及 SL/TP，中位持仓仅 2.0h；
+    同一参数需 26.8h 走完（8045 样本：2h 期望 -0.0963%/笔 → 48h +0.1219%/笔）。
+    score 是资金费率套利分，对 funding≈0 的 TradFi 与「交易是否在赚钱」无关，
+    拿它当退出条件等于随机退出；且入场有 trend 豁免、退出没有（不对称）。
+    改为「SL / TP + 时间上限」。**加密仍保留 score decay**（该机制对加密有效）。
+    ``TRADFI_SCORE_EXIT=on`` 可恢复旧行为。
+    """
     entry = float(pos.get("entry_price") or 0)
     if entry <= 0 or mark <= 0:
         return None
@@ -2043,8 +2134,26 @@ def _paper_exit_reason(
         return f"paper emergency close {pnl_pct:.1%}"
     if funding_now > EXTREME_FUNDING_EXIT:
         return f"paper extreme funding {funding_now:.2%}"
+
+    cls = pos.get("asset_class") or "加密"
+    if cls in TRADFI_CLASSES:
+        # TradFi：时间上限兜底；score decay 仅在显式开关打开时生效。
+        if TRADFI_MAX_HOLD_HOURS > 0:
+            open_ms = pos.get("open_ts_ms")
+            if open_ms:
+                held_h = (time.time() * 1000 - float(open_ms)) / 3_600_000.0
+                if held_h >= TRADFI_MAX_HOLD_HOURS:
+                    return (
+                        f"paper tradfi time limit {held_h:.1f}h "
+                        f">= {TRADFI_MAX_HOLD_HOURS:.0f}h"
+                    )
+        if TRADFI_SCORE_EXIT and score_now is not None:
+            min_score = MIN_SCORE_BY_CLASS.get(cls, MIN_SCORE)
+            if score_now < min_score:
+                return f"paper score decay {score_now:.1f} < {min_score}"
+        return None
+
     if score_now is not None:
-        cls = pos.get("asset_class") or "加密"
         min_score = MIN_SCORE_BY_CLASS.get(cls, MIN_SCORE)
         if score_now < min_score:
             return f"paper score decay {score_now:.1f} < {min_score}"
@@ -2282,10 +2391,24 @@ def run():
         return
 
     # Step 1: exits.
+    # 归属过滤（2026-09-22）：**只平 bot 自己开的仓**。此前本循环遍历**全部**持仓，
+    # 会把用户手工开的仓一并市价平掉 —— 开仓槽位有 _bot_owned_symbols() 正确排除
+    # 手工仓，但退出路径没有，与「bot 槽位 + 手工仓并存」的设计冲突。
+    # 判定口径与开仓槽位完全一致（trade_log 最近一条 open 且未过期）。
+    # ★ 不用 clientOrderId 前缀判定：交易所订单历史是**无时间界**的，bot 数天前
+    #   在同一 symbol 上的历史订单会让「用户刚手工新开的仓」看起来像 bot 仓，
+    #   反而把这个 bug 引回来。trade_log 口径天然带开仓时间，是正确信号。
+    bot_owned = _bot_owned_symbols(positions, state)
     for pos in positions:
         raw_sym = to_binance_symbol(pos.get("symbol", ""))
+        if raw_sym not in bot_owned:
+            print(
+                f"[autotrade] SKIP CLOSE {raw_sym}: not bot-owned "
+                f"(manual/untracked position — left untouched)"
+            )
+            continue
         try:
-            should_close, reason = check_exit(pos, coins)
+            should_close, reason = check_exit(pos, coins, state)
         except Exception as e:
             sys.stderr.write(f"[exit-check] {raw_sym}: {e}\n")
             continue

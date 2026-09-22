@@ -44,6 +44,8 @@ ERR_PRINT_INTERVAL_SEC = 60
 
 _last_alert = 0.0
 _last_err_print = 0.0
+# 上一次「因非 bot 仓而跳过」的 symbol 集合 —— 仅在变化时打印，避免 10s 轮询刷屏。
+_last_manual_skip: set = set()
 
 
 def _err(msg: str) -> None:
@@ -162,6 +164,7 @@ def _track_entries(entries: dict) -> None:
 
 
 def main():
+    global _last_manual_skip
     print("[monitor] Started", flush=True)
     ex = None
 
@@ -174,6 +177,12 @@ def main():
             active = set()
             entries = {}
             triggers = []
+            # 归属过滤（2026-09-22）：-10% 硬止损**只对 bot 自己开的仓生效**。
+            # 此前本循环对全部持仓生效，会把用户手工仓也强平 —— 与「bot 槽位 +
+            # 手工仓并存」的设计冲突（开仓槽位有 _bot_owned_symbols 排除手工仓，
+            # 但本强平路径没有）。判定口径与 autotrade 完全一致，避免两处不一致。
+            bot_owned = a._bot_owned_symbols(positions, a.load_state())
+            manual_skip = set()
 
             for p in positions:
                 contracts = abs(float(p.get("contracts", 0) or 0))
@@ -202,7 +211,22 @@ def main():
 
                 # Hard stop-loss fallback.
                 if pct <= HARD_SL_PCT:
+                    raw_sym = a.to_binance_symbol(sym)
+                    if raw_sym not in bot_owned:
+                        # 用户手工仓：只记录，绝不强平。
+                        manual_skip.add(raw_sym)
+                        continue
                     triggers.append((sym, side, entry, price, contracts, pct))
+
+            global _last_manual_skip
+            if manual_skip != _last_manual_skip:
+                if manual_skip:
+                    print(
+                        f"[monitor] manual positions at/below {HARD_SL_PCT:.0%} "
+                        f"skipped (not bot-owned): {sorted(manual_skip)}",
+                        flush=True,
+                    )
+                _last_manual_skip = manual_skip
 
             # 网络调用结束，以下才进入读改写。
             if entries:
