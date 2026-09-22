@@ -423,7 +423,11 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Funding Scanner v4 — FastAPI Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host")
+    # 默认只监听回环地址（2026-09-22 安全加固）。本服务的 /、/api/latest、
+    # /health、/ws/live 全部没有鉴权，历史上默认 0.0.0.0 使同局域网任意主机
+    # 可读取行情、探测服务状态并建立 WS 长连接。需要局域网访问时显式传
+    # `--host 0.0.0.0`。
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8080, help="Bind port")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload (dev)")
     args = parser.parse_args()
