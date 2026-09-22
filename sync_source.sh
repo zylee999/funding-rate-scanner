@@ -12,14 +12,6 @@ PROTECTED=(
   "trading_bot/state.json"
   "trading_bot/state.json.lock"
   "trading_bot/monitor_state.json"
-  # ── 2026-09-22 安全加固：以下三个文件带本机安全修复，而 origin/main 上仍是
-  # 旧版本（server.py 绑 0.0.0.0 + 无鉴权端点 + ACAO:*；server_fastapi.py 默认
-  # 绑 0.0.0.0；backup.sh 把含 .env 真实密钥的目录复制到桌面）。若不保护，
-  # 本脚本会在下一轮把它们 `git checkout origin/main --` 覆盖回去，修复随之失效。
-  # 待这些修复合并进 origin/main 后，这三项即可移除。
-  "server.py"
-  "server_fastapi.py"
-  "backup.sh"
   # ── 2026-09-20 补充的预防性保护（★ 更正：当日并无"缺口"）───────────────
   # 这两项**今天都不会被覆盖**：`origin/main` 里根本没有这两个路径，
   # 下面的 `git checkout origin/main -- "$f"` 会失败并落到
